@@ -213,6 +213,8 @@ def load_reservations(truth=None) -> dict[str, dict[str, Any]]:
         aid = (obj.get("attempt_id") or "").strip()
         if not aid:
             raise ValueError(f"{RESERVATIONS_FILE}:{idx}: missing attempt_id")
+        if aid in out:
+            raise ValueError(f"{RESERVATIONS_FILE}:{idx}: duplicate attempt_id {aid!r}")
         out[aid] = obj
     return out
 

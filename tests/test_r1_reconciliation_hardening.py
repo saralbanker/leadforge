@@ -153,6 +153,7 @@ def test_r1_attempt_quarantine_triage_and_verified_sent_resolution(tmp_path):
             "recipient": "new@example.test",
             "step": 1,
             "sender": IDENT,
+            "subject": "New check",
             "message_id": "<prealloc-1@orviontech.xyz>",
             "template_sha256": "c" * 64,
             "body_sha256": bhash,

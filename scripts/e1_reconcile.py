@@ -189,14 +189,9 @@ def _evaluate_dsn_for_row(dsn: dict, row: dict) -> tuple[str, dict, str]:
     expected_rcpt = L.norm_addr(row.get("recipient"))
     entries = dsn.get("entries") or []
     matched_entries = [e for e in entries if e.get("recipient") == expected_rcpt]
-    other_entries = [e for e in entries if e.get("recipient") and e.get("recipient") != expected_rcpt]
 
-    if entries and not matched_entries:
-        unnamed = [e for e in entries if not e.get("recipient")]
-        if unnamed and not other_entries:
-            matched_entries = unnamed
-        else:
-            return "UNCLASSIFIED_DSN", dsn, f"DSN recipient(s) {[e.get('recipient') for e in entries]} do not match ledger recipient {expected_rcpt}"
+    if not expected_rcpt or not matched_entries:
+        return "UNCLASSIFIED_DSN", dsn, f"DSN lacks a recipient-specific block matching ledger recipient {expected_rcpt}"
 
     if len(matched_entries) > 1:
         actions = {e.get("action") for e in matched_entries}
@@ -204,7 +199,7 @@ def _evaluate_dsn_for_row(dsn: dict, row: dict) -> tuple[str, dict, str]:
         if len(actions) > 1 or len(statuses) > 1:
             return "UNCLASSIFIED_DSN", dsn, "conflicting DSN entries for recipient"
 
-    entry = matched_entries[0] if matched_entries else {"action": dsn.get("action", ""), "status": dsn.get("status", "")}
+    entry = matched_entries[0]
     action = (entry.get("action") or "").strip().lower()
     status = (entry.get("status") or "").strip()
     scoped_dsn = dict(dsn, action=action, status=status, recipients=[expected_rcpt] if expected_rcpt else dsn.get("recipients", []))
@@ -565,11 +560,15 @@ def reconcile(
         })
 
     latest_attempts = L.latest_attempts_by_id(list(attempts)) if attempts else {}
-    attempts_by_mid: dict[str, dict] = {}
+    attempts_by_mid: dict[str, list[dict]] = {}
     for att in latest_attempts.values():
         amid = L.norm_msgid(att.get("message_id"))
         if amid:
-            attempts_by_mid[amid] = att
+            attempts_by_mid.setdefault(amid, []).append(att)
+
+    for aid in sorted(set(reservations) - set(latest_attempts)):
+        res.unresolved_attempts.append(aid)
+        blocking_items.append(f"ORPHAN_RESERVATION:{aid}")
 
     sent = [m for m in sent_msgs if (msg_effective_dt(m) is None or msg_effective_dt(m) >= epoch)]
     res.sent_checked = len(sent)
@@ -610,15 +609,27 @@ def reconcile(
             continue
 
         # Check if this Sent message resolves an initiated/ambiguous/quarantined/accepted-unledgered attempt with pre-allocated Message-ID
-        att = attempts_by_mid.get(mid)
+        candidates = attempts_by_mid.get(mid, [])
+        if len(candidates) > 1:
+            res.mismatches.append({"code": "DUPLICATE_ATTEMPT_MESSAGE_ID", "message_id": mid,
+                                   "detail": "multiple attempts share this Message-ID"})
+            continue
+        att = candidates[0] if candidates else None
         if att is not None:
             aid = att["attempt_id"]
             resv = reservations.get(aid, {})
             expected_rcpt = L.norm_addr(att["recipient"])
             expected_body = resv.get("body_sha256", "")
-            sender_ok = (not sent_from or sent_from == ident or (resv.get("sender") and sent_from == L.norm_addr(resv["sender"])))
-            body_ok = (not expected_body or expected_body == body_hash)
-            if set(rcpts) == {expected_rcpt} and sender_ok and body_ok:
+            sender_ok = bool(sent_from and ident and resv.get("sender")) and sent_from == ident == L.norm_addr(resv["sender"])
+            body_ok = bool(expected_body) and expected_body == body_hash
+            subject_ok = bool(resv.get("subject")) and " ".join(str(m.get("Subject", "")).split()) == " ".join(str(resv["subject"]).split())
+            identity_ok = (resv.get("attempt_id") == aid
+                           and L.norm_msgid(resv.get("message_id")) == mid
+                           and resv.get("cohort_id") == att.get("cohort")
+                           and resv.get("business_id") == att.get("business_id")
+                           and str(resv.get("step")) == str(att.get("step"))
+                           and L.norm_addr(resv.get("recipient")) == expected_rcpt)
+            if len(group) == 1 and set(rcpts) == {expected_rcpt} and sender_ok and body_ok and subject_ok and identity_ok:
                 dt = msg_effective_dt(m)
                 srow = {
                     "ts_utc": iso_utc(dt) if dt else (att.get("ts_utc") or iso_utc(now)),
@@ -651,6 +662,9 @@ def reconcile(
                     latest_attempts[aid] = dict(att, status="reconciled_sent", message_id=f"<{mid}>")
                 res.bq5_events.append({"event_id": mid, "bq5_status": BQ5_MATCHED_SENT_FOLDER, "event_type": "SENT_MATCHED"})
                 continue
+            res.mismatches.append({"code": "ATTEMPT_EVIDENCE_MISMATCH", "message_id": mid,
+                                   "detail": "Sent copy or reservation lacks matching identity, sender, recipients, subject, or body evidence"})
+            continue
 
         replied_to = next((inbound_event_ids[i] for i in _ids_in(m.get("In-Reply-To")) if i in inbound_event_ids), None)
         dt = msg_effective_dt(m)
@@ -718,16 +732,16 @@ def reconcile(
     # Check unresolved attempts in attempts.csv (D06)
     all_sends = list(sends) + res.new_sends
     sends_mids = {L.norm_msgid(r["message_id"]) for r in all_sends if L.norm_msgid(r["message_id"])}
-    sends_keys = {
-        (r["cohort"], r["business_id"], str(r["step"]), L.norm_addr(r["recipient"]))
-        for r in all_sends
-    }
     for aid, att in sorted(latest_attempts.items()):
         st = att["status"]
         amid = L.norm_msgid(att.get("message_id"))
-        key = (att["cohort"], att["business_id"], str(att["step"]), L.norm_addr(att["recipient"]))
+        matched_sends = [r for r in all_sends if amid and L.norm_msgid(r.get("message_id")) == amid]
+        exact_send = (len(matched_sends) == 1 and len(attempts_by_mid.get(amid, [])) == 1
+                      and all(str(matched_sends[0].get(k, "")) == str(att.get(k, ""))
+                              for k in ("cohort", "business_id", "step"))
+                      and L.norm_addr(matched_sends[0].get("recipient")) == L.norm_addr(att.get("recipient")))
         if st == "accepted":
-            if amid not in sends_mids and key not in sends_keys:
+            if not exact_send:
                 res.unresolved_attempts.append(aid)
                 blocking_items.append(f"UNRESOLVED_ATTEMPT:{aid}")
             continue
@@ -747,7 +761,7 @@ def reconcile(
                     "error_detail": decision[1] or "triaged as not sent",
                 })
                 continue
-            if decision and decision[0] == "reconciled_sent" and (amid in sends_mids or key in sends_keys):
+            if decision and decision[0] == "reconciled_sent" and exact_send:
                 res.new_attempts.append({
                     "attempt_id": aid,
                     "ts_utc": iso_utc(now),
