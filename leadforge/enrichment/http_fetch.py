@@ -12,13 +12,45 @@ from typing import Optional
 
 import httpx
 
-_CACHE: dict[str, tuple[float, str]] = {}
+_CACHE: dict[str, tuple[float, str, str]] = {}
 _CACHE_TTL_SECONDS = 6 * 3600
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+
+def _resolved_url(resp, fallback_url: str) -> str:
+    raw = getattr(resp, "url", None)
+    if isinstance(raw, (str, httpx.URL)):
+        s = str(raw).strip()
+        if s.startswith(("http://", "https://")):
+            return s
+    return fallback_url
+
+
+async def fetch_page_with_url(url: str, timeout: float) -> tuple[Optional[str], str]:
+    """Fetches a page's HTML and returns `(html, final_url)` after redirects."""
+    now = time.monotonic()
+    cached = _CACHE.get(url)
+    if cached and now - cached[0] < _CACHE_TTL_SECONDS:
+        return cached[1], cached[2]
+
+    async with httpx.AsyncClient(
+        headers={"User-Agent": _USER_AGENT},
+        timeout=timeout,
+        follow_redirects=True,
+        verify=True,
+    ) as client:
+        resp = await client.get(url)
+        final_url = _resolved_url(resp, url)
+        if resp.status_code != 200:
+            return None, final_url
+        html = resp.text
+
+    _CACHE[url] = (now, html, final_url)
+    return html, final_url
 
 
 async def fetch_page(url: str, timeout: float) -> Optional[str]:
@@ -38,8 +70,9 @@ async def fetch_page(url: str, timeout: float) -> Optional[str]:
         if resp.status_code != 200:
             return None
         html = resp.text
+        final_url = _resolved_url(resp, url)
 
-    _CACHE[url] = (now, html)
+    _CACHE[url] = (now, html, final_url)
     return html
 
 

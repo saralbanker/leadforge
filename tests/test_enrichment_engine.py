@@ -93,7 +93,16 @@ def test_website_provider_extracts_emails():
     asyncio.run(_test())
 
 
-def test_orchestrator_end_to_end(temp_db):
+def test_orchestrator_end_to_end(temp_db, monkeypatch):
+    from types import SimpleNamespace
+    import dns.asyncresolver
+
+    async def _fake_resolve(domain, rdtype):
+        assert rdtype == "MX"
+        return [SimpleNamespace(exchange=f"mx.{domain}.")]
+
+    monkeypatch.setattr(dns.asyncresolver, "resolve", _fake_resolve)
+
     async def _test():
         # Setup test business in SQLite
         conn = get_db_connection()

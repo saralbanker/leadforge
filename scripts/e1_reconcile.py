@@ -830,6 +830,65 @@ def sender_identity() -> str:
     return ident
 
 
+def compute_bq6_metrics(
+    sends: list[dict],
+    attempts: list[dict],
+    events: list[dict],
+    outcomes: list[dict] = (),
+    *,
+    cohort: str | None = None,
+    cohort_n: int | None = None,
+) -> dict[str, int | float | str]:
+    """BQ-6 measurable qualified response denominators aligned with qualification scorecard.
+
+    Distinguishes SMTP acceptance from observed unbounced delivery and verified QHC outcomes.
+    """
+    scoped_sends = [
+        r for r in sends
+        if r.get("cohort") not in ("PRE", "MANUAL")
+        and (cohort is None or r.get("cohort") == cohort)
+    ]
+    t1_businesses = {r["business_id"] for r in scoped_sends if r.get("step") == "1" and r.get("business_id")}
+    accepted_businesses = {r["business_id"] for r in scoped_sends if r.get("business_id")}
+    accepted_count = len({(r.get("cohort", ""), r.get("business_id", ""), str(r.get("step", ""))) for r in scoped_sends if r.get("business_id")})
+
+    hard_bounce_biz = {
+        e["business_id"] for e in events
+        if e.get("event_type") == "DSN_FAILED"
+        and _HARD_BOUNCE_5XX_RE.search(e.get("dsn_status") or "")
+        and e.get("business_id") in accepted_businesses
+    }
+    unsub_biz = {
+        e["business_id"] for e in events
+        if e.get("event_type") == "UNSUBSCRIBE"
+        and e.get("business_id") in accepted_businesses
+    }
+    human_reply_biz = {
+        e["business_id"] for e in events
+        if e.get("event_type") in ("REPLY", "NEGATIVE_REPLY", "UNSUBSCRIBE")
+        and e.get("business_id") in accepted_businesses
+    }
+    qualified_pos_biz = {
+        o["business_id"] for o in outcomes
+        if o.get("business_id") in accepted_businesses
+        and (o.get("tier") or "").strip().upper() in ("QHC", "QHC_POSITIVE", "POSITIVE", "TIER_1", "1")
+    }
+
+    eligible_verified = cohort_n if cohort_n is not None else len(t1_businesses)
+    unbounced_delivered = max(0, len(t1_businesses) - len(hard_bounce_biz))
+    return {
+        "eligible_verified": eligible_verified,
+        "accepted": accepted_count,
+        "accepted_businesses": len(t1_businesses),
+        "unbounced_delivered": unbounced_delivered,
+        "human_replies": len(human_reply_biz),
+        "qualified_positive_responses": len(qualified_pos_biz),
+        "unsubscribes": len(unsub_biz),
+        "hard_bounces": len(hard_bounce_biz),
+        "delivery_note": "unbounced_delivered counts SMTP-accepted T1 businesses minus observed 5.x.x DSNs; recipient inbox placement is not established by SMTP acceptance.",
+    }
+
+
 def _compute_bq5_summary(all_events: list[dict], res: Result) -> dict[str, int]:
     counts: dict[str, int] = {}
     for item in res.bq5_events:
@@ -1102,6 +1161,9 @@ def main(argv=None, source=None, truth=None, now=None, identity=None) -> int:
 
             gaps = list(res.unavailable_gaps) + epistemic_notes
             bq5_counts = _compute_bq5_summary(events + res.new_events, res)
+            outcomes_path = truth / "outcomes.csv"
+            outcomes_rows = L.read_rows(outcomes_path) if outcomes_path.exists() else []
+            bq6_summary = compute_bq6_metrics(sends + res.new_sends, attempts + res.new_attempts, events + res.new_events, outcomes_rows)
             complete_scan = (not folder_errors) and set(REQUIRED_FOLDERS).issubset(set(folders_checked))
             ok = not res.mismatches and not res.blocking and complete_scan
 
@@ -1127,6 +1189,7 @@ def main(argv=None, source=None, truth=None, now=None, identity=None) -> int:
                 "trash_checked": trash_checked,
                 "unavailable_evidence_gaps": gaps,
                 "bq5_summary": bq5_counts,
+                "bq6_summary": bq6_summary,
                 "ledger_snapshot_hashes": base_hashes,
             }
             files_to_publish["reconcile_state.json"] = (json.dumps(state, indent=2) + "\n").encode("utf-8")

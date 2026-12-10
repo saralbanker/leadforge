@@ -49,7 +49,19 @@ def _block_live_mail(monkeypatch):
             raise ConnectionRefusedError(f"outbound network connection to {address} blocked by LEADFORGE_STRICT_OFFLINE")
         return real_create_connection(address, *args, **kwargs)
 
+    real_connect = socket.socket.connect
+
+    def guarded_socket_connect(self, address):
+        host = address[0] if isinstance(address, tuple) and address else ""
+        port = address[1] if isinstance(address, tuple) and len(address) > 1 else None
+        if port in _MAIL_PORTS:
+            raise ConnectionRefusedError(f"live mail socket connect to {address!r} blocked in tests")
+        if os.environ.get("LEADFORGE_STRICT_OFFLINE") == "1" and isinstance(address, tuple) and host not in ("127.0.0.1", "localhost", "::1", ""):
+            raise ConnectionRefusedError(f"strict offline mode blocked socket connect to {address!r}")
+        return real_connect(self, address)
+
     monkeypatch.setattr(socket, "create_connection", guarded_create_connection)
+    monkeypatch.setattr(socket.socket, "connect", guarded_socket_connect)
     yield
 
 

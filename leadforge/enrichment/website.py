@@ -1,6 +1,7 @@
 """Website enrichment provider executing async multi-page crawling."""
 
 import asyncio
+import hashlib
 import re
 import urllib.parse
 from datetime import datetime, timezone
@@ -13,10 +14,23 @@ from leadforge.enrichment.base import (
     EnrichmentResult,
     is_non_business_host,
 )
-from leadforge.enrichment.http_fetch import fetch_page
+from leadforge.enrichment.http_fetch import fetch_page as _default_fetch_page, fetch_page_with_url
 from leadforge.normalizer import normalize_email, is_valid_recipient_email
 from leadforge.outreach.discovery import GENERIC_EMAILS_IGNORE
 from leadforge.utils import get_logger
+
+fetch_page = _default_fetch_page
+_EMAIL_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+'-])([A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?![A-Za-z0-9._%+'-])"
+)
+
+
+def _hosts_match_same_business(requested_url: str, final_url: str) -> bool:
+    req_host = (urllib.parse.urlparse(requested_url).netloc or "").split(":")[0].lower().removeprefix("www.")
+    fin_host = (urllib.parse.urlparse(final_url).netloc or "").split(":")[0].lower().removeprefix("www.")
+    if not req_host or not fin_host or is_non_business_host(fin_host):
+        return False
+    return fin_host == req_host or fin_host.endswith("." + req_host) or req_host.endswith("." + fin_host)
 
 logger = get_logger()
 
@@ -84,11 +98,11 @@ class WebsiteProvider(BaseEnrichmentProvider):
         visited_urls: Set[str] = set()
 
         # 1. Crawl Homepage
-        homepage_html, subpage_links = await self._fetch_and_parse(target_url, visited_urls)
+        homepage_html, home_final_url, subpage_links = await self._fetch_and_parse(target_url, visited_urls)
         if homepage_html:
             results.extend(
                 self._extract_emails_from_html(
-                    homepage_html, target_url, context="homepage"
+                    homepage_html, home_final_url, context="homepage", requested_url=target_url
                 )
             )
 
@@ -100,11 +114,11 @@ class WebsiteProvider(BaseEnrichmentProvider):
             sub_results = await asyncio.gather(*tasks, return_exceptions=True)
             for sub_link, res in zip(sub_targets, sub_results):
                 if isinstance(res, tuple):
-                    sub_html, _ = res
+                    sub_html, sub_final_url, _ = res
                     if sub_html:
                         results.extend(
                             self._extract_emails_from_html(
-                                sub_html, sub_link, context="contact_subpage"
+                                sub_html, sub_final_url, context="contact_subpage", requested_url=sub_link
                             )
                         )
 
@@ -112,47 +126,66 @@ class WebsiteProvider(BaseEnrichmentProvider):
 
     async def _fetch_and_parse(
         self, url: str, visited: Set[str]
-    ) -> tuple[Optional[str], List[str]]:
+    ) -> tuple[Optional[str], str, List[str]]:
         if url in visited:
-            return None, []
+            return None, url, []
         visited.add(url)
 
         try:
-            html = await fetch_page(url, self._timeout)
+            if fetch_page is not _default_fetch_page:
+                html = await fetch_page(url, self._timeout)
+                final_url = url
+            else:
+                html, final_url = await fetch_page_with_url(url, self._timeout)
             if not html:
-                return None, []
+                return None, final_url, []
+            if not _hosts_match_same_business(url, final_url):
+                logger.warning(f"[WebsiteProvider] Rejected cross-domain redirect {url} -> {final_url}")
+                return None, final_url, []
 
             soup = BeautifulSoup(html, "html.parser")
 
             subpage_links: List[str] = []
-            base_parsed = urllib.parse.urlparse(url)
+            base_parsed = urllib.parse.urlparse(final_url)
 
             for a_tag in soup.find_all("a", href=True):
                 href = str(a_tag["href"]).strip()
                 if _CONTACT_PAGE_REGEX.search(href):
-                    full_url = urllib.parse.urljoin(url, href)
+                    full_url = urllib.parse.urljoin(final_url, href)
                     sub_parsed = urllib.parse.urlparse(full_url)
                     # Stay on same domain
                     if sub_parsed.netloc == base_parsed.netloc and full_url not in visited:
                         if full_url not in subpage_links:
                             subpage_links.append(full_url)
 
-            return html, subpage_links
+            return html, final_url, subpage_links
         except Exception as e:
             logger.debug(f"[WebsiteProvider] Fetch error on {url}: {e}")
-            return None, []
+            return None, url, []
 
     def _extract_emails_from_html(
-        self, html: str, url: str, context: str
+        self, html: str, url: str, context: str, *, requested_url: str | None = None
     ) -> List[EnrichmentResult]:
         found: List[EnrichmentResult] = []
         soup = BeautifulSoup(html, "html.parser")
+        raw_text = soup.get_text(separator=" ", strip=True)
+
+        def _snippet_for(needle: str) -> tuple[str, str]:
+            idx = raw_text.lower().find(needle.lower())
+            if idx >= 0:
+                lo = max(0, idx - 60)
+                hi = min(len(raw_text), idx + len(needle) + 60)
+                snip = " ".join(raw_text[lo:hi].split())
+            else:
+                snip = " ".join(raw_text[:160].split())
+            ref = "sha256:" + hashlib.sha256(snip.encode("utf-8")).hexdigest()[:16]
+            return snip, ref
 
         # Extract mailto links (highest confidence context)
         for link in soup.find_all("a", href=re.compile(r"^mailto:", re.IGNORECASE)):
             href = str(link.get("href", ""))
             match = re.search(
-                r"mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+                r"mailto:([A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)",
                 href,
                 re.IGNORECASE,
             )
@@ -160,6 +193,7 @@ class WebsiteProvider(BaseEnrichmentProvider):
                 email = normalize_email(match.group(1))
                 if not is_valid_recipient_email(email)[0] or email in GENERIC_EMAILS_IGNORE:
                     continue
+                snip, ref = _snippet_for(email)
                 found.append(
                     EnrichmentResult(
                         email=email,
@@ -167,19 +201,24 @@ class WebsiteProvider(BaseEnrichmentProvider):
                         source_url=url,
                         confidence_score=0.95 if context == "homepage" else 0.90,
                         discovery_context=f"{context}_mailto",
+                        metadata={
+                            "requested_url": requested_url or url,
+                            "final_url": url,
+                            "evidence_snippet": snip,
+                            "evidence_ref": ref,
+                        },
                         source_type="website_mailto",
                         discovered_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         extractor_version=EXTRACTOR_VERSION,
                     )
                 )
 
-        # Regex scan text body
-        raw_text = soup.get_text(separator=" ")
-        pattern = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
-        for match in pattern.findall(raw_text):
+        # Regex scan text body with strict token boundaries
+        for match in _EMAIL_TOKEN_RE.findall(raw_text):
             email = normalize_email(match)
             if not is_valid_recipient_email(email)[0] or email in GENERIC_EMAILS_IGNORE:
                 continue
+            snip, ref = _snippet_for(email)
             found.append(
                 EnrichmentResult(
                     email=email,
@@ -187,6 +226,12 @@ class WebsiteProvider(BaseEnrichmentProvider):
                     source_url=url,
                     confidence_score=0.85 if context == "homepage" else 0.80,
                     discovery_context=f"{context}_body_text",
+                    metadata={
+                        "requested_url": requested_url or url,
+                        "final_url": url,
+                        "evidence_snippet": snip,
+                        "evidence_ref": ref,
+                    },
                     source_type="website_body_text",
                     discovered_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     extractor_version=EXTRACTOR_VERSION,

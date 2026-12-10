@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS dispatch_sends (
 
 CREATE INDEX IF NOT EXISTS idx_v2_sends_rcpt ON dispatch_sends(recipient);
 CREATE INDEX IF NOT EXISTS idx_v2_sends_biz ON dispatch_sends(business_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_sends_msgid ON dispatch_sends(message_id) WHERE message_id != '';
 
 -- Read-only mirror of truth events.csv
 CREATE TABLE IF NOT EXISTS mailbox_events (

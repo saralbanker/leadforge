@@ -30,6 +30,7 @@ for _p in (str(_REPO_ROOT), str(_SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import e1_build_list as B  # noqa: E402
 import e1_lib as L  # noqa: E402
 from leadforge.outreach import dispatch_gate as DG  # noqa: E402
 
@@ -139,11 +140,15 @@ def _preflight(truth: Path, cohort: str, now: datetime, live: bool, app_root: Pa
     sends = L.read_rows(truth / "sends.csv")
     reservations = L.load_reservations(truth)
 
-    # 8. Post-recovery explicit launch authorization bound to hashes/caps/expiry/reconcile/window
+    # 8. Post-recovery explicit launch authorization & rendered copy grounding
     auth_rec: dict | None = None
     try:
         seed_exc = L.load_seed_exceptions(truth) if cohort.startswith("E0") else set()
         planned, _ = plan_sends(c, sends, events, dnc_rows, now, attempts=attempts, seed_exceptions=seed_exc)
+        for p in planned:
+            ok_msg, msg_issues = B.validate_rendered_message(f"{p.subject}\n\n{p.body}")
+            if not ok_msg:
+                errors.append(f"[9] unverified claim in rendered T{p.step} for {p.row['business_id']}: {'; '.join(msg_issues)}")
         steps_needed = sorted({item.step for item in planned}) or [1]
         for stage in steps_needed:
             matched, reason = L.validate_launch_authorization(

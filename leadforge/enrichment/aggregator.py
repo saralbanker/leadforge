@@ -118,6 +118,7 @@ _FREEMAIL_DOMAINS = frozenset(
 
 DOMAIN_MX_VALID = "DOMAIN_MX_VALID"
 DOMAIN_NO_MX = "DOMAIN_NO_MX"
+DOMAIN_NULL_MX = "DOMAIN_NULL_MX"
 DOMAIN_NXDOMAIN = "DOMAIN_NXDOMAIN"
 DOMAIN_DNS_ERROR = "DOMAIN_DNS_ERROR"
 DOMAIN_MX_NOT_CHECKED = "DOMAIN_MX_NOT_CHECKED"
@@ -256,10 +257,13 @@ class EmailCandidateAggregator:
 
         try:
             answers = await dns.asyncresolver.resolve(dom, "MX")
+            raw_exchanges = [str(rdata.exchange).strip().lower() for rdata in answers]
             mx_hosts = tuple(
-                sorted(str(rdata.exchange).rstrip(".").lower() for rdata in answers)
+                sorted(ex.rstrip(".") for ex in raw_exchanges if ex and ex != "." and "." in ex.rstrip("."))
             )
-            if mx_hosts:
+            if any(ex == "." for ex in raw_exchanges) and not mx_hosts:
+                res = DomainValidationResult(dom, DOMAIN_NULL_MX, False, (), "RFC 7505 Null MX")
+            elif mx_hosts:
                 res = DomainValidationResult(dom, DOMAIN_MX_VALID, True, mx_hosts)
             else:
                 res = DomainValidationResult(dom, DOMAIN_NO_MX, False, (), "empty MX answer")

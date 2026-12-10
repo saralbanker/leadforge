@@ -939,6 +939,7 @@ def main() -> int:
             confidence = "HIGH"
 
         if syntax_ok is False:
+            recon_status = "CONFLICT_MANUAL_REVIEW"
             phase_b_class = "CONFLICTED"
             confidence = "LOW"
 
