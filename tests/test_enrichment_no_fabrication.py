@@ -8,7 +8,6 @@ exist so that behaviour cannot return.
 
 import asyncio
 import re
-import socket
 from pathlib import Path
 
 import pytest
@@ -116,37 +115,17 @@ def test_mx_verification_is_on_by_default():
     assert EmailCandidateAggregator()._verify_mx is True
 
 
-def test_domain_existence_check_uses_keyword_args():
-    """Regression: loop.getaddrinfo takes only (host, port) positionally.
-
-    Passing family/type positionally raised TypeError for every domain, which
-    the outer handler swallowed — so enabling verify_mx rejected everything.
-    """
-    async def _test():
-        agg = EmailCandidateAggregator(verify_mx=True)
-        assert await agg._check_domain_has_mx("localhost.") in (True, False)  # must not raise
-        assert await agg._check_domain_has_mx("") is False
-
-    asyncio.run(_test())
-
-
-def test_domain_existence_fallback_passes_getaddrinfo_family_and_type_by_keyword(monkeypatch):
-    """The fallback must not regress to the positional-argument TypeError."""
+def test_domain_mx_check_fails_closed_without_a_record_fallback(monkeypatch):
+    """V2 BQ-4: Missing dnspython or NXDOMAIN must fail closed without A-record fallback."""
     import sys
 
-    class FakeLoop:
-        async def getaddrinfo(self, host, port, **kwargs):
-            assert host == "mail.example"
-            assert port is None
-            assert kwargs["family"] == socket.AF_INET
-            assert kwargs["type"] == socket.SOCK_STREAM
-            return [(None, None, None, None, None)]
-
     async def _test():
         agg = EmailCandidateAggregator(verify_mx=True)
-        monkeypatch.setattr(asyncio, "get_event_loop", lambda: FakeLoop())
         monkeypatch.setitem(sys.modules, "dns", None)
-        assert await agg._check_domain_has_mx("mail.example") is True
+        monkeypatch.setitem(sys.modules, "dns.asyncresolver", None)
+        monkeypatch.setitem(sys.modules, "dns.resolver", None)
+        assert await agg._check_domain_has_mx("mail.example") is False
+        assert await agg._check_domain_has_mx("") is False
 
     asyncio.run(_test())
 

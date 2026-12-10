@@ -3,11 +3,13 @@
 import asyncio
 import re
 import urllib.parse
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Set, Optional
 from bs4 import BeautifulSoup
 
 from leadforge.enrichment.base import (
     BaseEnrichmentProvider,
+    EXTRACTOR_VERSION,
     EnrichmentResult,
     is_non_business_host,
 )
@@ -91,13 +93,12 @@ class WebsiteProvider(BaseEnrichmentProvider):
             )
 
         # 2. Crawl shallow subpages concurrently (depth-1: contact/about links)
-        tasks = []
-        for sub_link in subpage_links[: self._max_subpages]:
-            tasks.append(self._fetch_and_parse(sub_link, visited_urls))
+        sub_targets = subpage_links[: self._max_subpages]
+        tasks = [self._fetch_and_parse(sub_link, visited_urls) for sub_link in sub_targets]
 
         if tasks:
             sub_results = await asyncio.gather(*tasks, return_exceptions=True)
-            for res in sub_results:
+            for sub_link, res in zip(sub_targets, sub_results):
                 if isinstance(res, tuple):
                     sub_html, _ = res
                     if sub_html:
@@ -166,6 +167,9 @@ class WebsiteProvider(BaseEnrichmentProvider):
                         source_url=url,
                         confidence_score=0.95 if context == "homepage" else 0.90,
                         discovery_context=f"{context}_mailto",
+                        source_type="website_mailto",
+                        discovered_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        extractor_version=EXTRACTOR_VERSION,
                     )
                 )
 
@@ -183,6 +187,9 @@ class WebsiteProvider(BaseEnrichmentProvider):
                     source_url=url,
                     confidence_score=0.85 if context == "homepage" else 0.80,
                     discovery_context=f"{context}_body_text",
+                    source_type="website_body_text",
+                    discovered_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    extractor_version=EXTRACTOR_VERSION,
                 )
             )
 

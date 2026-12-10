@@ -1,14 +1,20 @@
 """Email Candidate Aggregator module for LeadForge Business Enrichment Layer.
 
 Handles deduplication, syntax validation, generic ignore-list filtering,
-async MX domain verification, and source-weighted confidence scoring.
+authoritative dnspython MX verification (no A-record fallback), separated
+domain vs mailbox validation (BQ-4), provenance & no-fabrication checks
+(BQ-1, BQ-2), and source-weighted confidence scoring.
 """
 
-import asyncio
 import re
-import socket
-from typing import List, Dict, Optional
-from leadforge.enrichment.base import EnrichmentResult, is_non_business_host
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Set
+from leadforge.enrichment.base import (
+    EXTRACTOR_VERSION,
+    FABRICATION_MARKERS,
+    EnrichmentResult,
+    is_non_business_host,
+)
 from leadforge.utils import get_logger
 
 logger = get_logger()
@@ -93,16 +99,189 @@ _EMAIL_SYNTAX_REGEX = re.compile(
     r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
 )
 
+_FREEMAIL_DOMAINS = frozenset(
+    {
+        "gmail.com",
+        "yahoo.com",
+        "yahoo.co.in",
+        "yahoo.in",
+        "hotmail.com",
+        "outlook.com",
+        "live.com",
+        "rediffmail.com",
+        "icloud.com",
+        "proton.me",
+        "protonmail.com",
+        "aol.com",
+    }
+)
+
+DOMAIN_MX_VALID = "DOMAIN_MX_VALID"
+DOMAIN_NO_MX = "DOMAIN_NO_MX"
+DOMAIN_NXDOMAIN = "DOMAIN_NXDOMAIN"
+DOMAIN_DNS_ERROR = "DOMAIN_DNS_ERROR"
+DOMAIN_MX_NOT_CHECKED = "DOMAIN_MX_NOT_CHECKED"
+
+MAILBOX_DELIVERABILITY_UNKNOWN = "MAILBOX_DELIVERABILITY_UNKNOWN"
+MAILBOX_SYNTAX_INVALID = "MAILBOX_SYNTAX_INVALID"
+MAILBOX_ROLE_UNMONITORED = "MAILBOX_ROLE_UNMONITORED"
+MAILBOX_FREEMAIL = "MAILBOX_FREEMAIL"
+MAILBOX_CONFIRMED_BOUNCE = "MAILBOX_CONFIRMED_BOUNCE"
+
+
+@dataclass(frozen=True)
+class DomainValidationResult:
+    """Result of domain-level DNS/MX validation (distinct from mailbox checks)."""
+
+    domain: str
+    status: str
+    has_mx: bool
+    mx_records: tuple[str, ...] = ()
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class MailboxValidationResult:
+    """Result of mailbox-level checks (distinct from domain MX validity)."""
+
+    email: str
+    status: str
+    syntax_valid: bool
+    role_category: str
+    is_freemail: bool
+    confirmed_bounce: bool = False
+
+
+def is_fabricated_candidate(item: EnrichmentResult) -> bool:
+    """Return True if candidate carries fabrication/pattern-guessing markers (BQ-2)."""
+    ctx = (item.discovery_context or "").strip().lower()
+    src_type = (item.source_type or "").strip().lower()
+    prov = (item.source_provider or "").strip().lower()
+    meta = item.metadata or {}
+    if meta.get("fabricated") or meta.get("is_fabricated") or meta.get("guessed"):
+        return True
+    for marker in FABRICATION_MARKERS:
+        if marker in ctx or marker in src_type or marker in prov:
+            return True
+    return False
+
+
+def has_valid_provenance(item: EnrichmentResult) -> bool:
+    """Verify BQ-1 provenance fields (authentic HTTP(S) source_url and source_type)."""
+    url = (item.source_url or "").strip()
+    if not re.match(r"^https?://\S+$", url, re.IGNORECASE):
+        return False
+    if not (item.source_type or item.source_provider or "").strip():
+        return False
+    return True
+
+
+def classify_role_category(email: str) -> str:
+    """Classify local-part role without fabricating addresses."""
+    local = email.split("@")[0].strip().lower()
+    base = re.sub(r"[._-]?\d+$", "", local)
+    if base in _ROLE_UNMONITORED:
+        return "unmonitored"
+    if base in _ROLE_GENERIC:
+        return "generic"
+    if base in _ROLE_PREFERRED:
+        return "preferred"
+    if re.fullmatch(r"[a-z]+([._-][a-z]+)?", base) and len(base) >= 3:
+        return "person"
+    return "other"
+
+
+def validate_mailbox_candidate(
+    email: str,
+    known_bounces: Optional[Set[str]] = None,
+) -> MailboxValidationResult:
+    """Perform mailbox-level validation separately from domain/MX checks (BQ-4)."""
+    cleaned = (email or "").strip().lower()
+    if not _EMAIL_SYNTAX_REGEX.match(cleaned):
+        return MailboxValidationResult(
+            email=cleaned,
+            status=MAILBOX_SYNTAX_INVALID,
+            syntax_valid=False,
+            role_category="invalid",
+            is_freemail=False,
+        )
+    domain = cleaned.split("@")[-1]
+    is_free = domain in _FREEMAIL_DOMAINS
+    role_cat = classify_role_category(cleaned)
+    bounced = bool(known_bounces and cleaned in {b.strip().lower() for b in known_bounces})
+    if bounced:
+        status = MAILBOX_CONFIRMED_BOUNCE
+    elif role_cat == "unmonitored":
+        status = MAILBOX_ROLE_UNMONITORED
+    elif is_free:
+        status = MAILBOX_FREEMAIL
+    else:
+        # Without SMTP RCPT/DSN evidence, mailbox deliverability is honestly unknown
+        status = MAILBOX_DELIVERABILITY_UNKNOWN
+    return MailboxValidationResult(
+        email=cleaned,
+        status=status,
+        syntax_valid=True,
+        role_category=role_cat,
+        is_freemail=is_free,
+        confirmed_bounce=bounced,
+    )
+
 
 class EmailCandidateAggregator:
     """Aggregates, filters, ranks, and selects candidate emails from providers."""
 
-    def __init__(self, verify_mx: bool = True):
+    def __init__(self, verify_mx: bool = True, require_provenance: bool = False):
         self._verify_mx = verify_mx
-        self._mx_cache: Dict[str, bool] = {}
+        self._require_provenance = require_provenance
+        self._mx_cache: Dict[str, DomainValidationResult] = {}
+
+    async def validate_domain_mx(self, domain: str) -> DomainValidationResult:
+        """Authoritative dnspython MX check with zero A-record fallback (BQ-4)."""
+        dom = (domain or "").strip().lower().rstrip(".")
+        if not dom or "." not in dom:
+            return DomainValidationResult(dom, DOMAIN_NXDOMAIN, False, (), "invalid domain")
+        if dom in self._mx_cache:
+            return self._mx_cache[dom]
+
+        try:
+            import dns.asyncresolver
+            import dns.resolver
+        except ImportError as exc:
+            res = DomainValidationResult(
+                dom, DOMAIN_DNS_ERROR, False, (), f"dnspython missing: {exc}"
+            )
+            self._mx_cache[dom] = res
+            return res
+
+        try:
+            answers = await dns.asyncresolver.resolve(dom, "MX")
+            mx_hosts = tuple(
+                sorted(str(rdata.exchange).rstrip(".").lower() for rdata in answers)
+            )
+            if mx_hosts:
+                res = DomainValidationResult(dom, DOMAIN_MX_VALID, True, mx_hosts)
+            else:
+                res = DomainValidationResult(dom, DOMAIN_NO_MX, False, (), "empty MX answer")
+        except dns.resolver.NXDOMAIN:
+            res = DomainValidationResult(dom, DOMAIN_NXDOMAIN, False, (), "NXDOMAIN")
+        except dns.resolver.NoAnswer:
+            res = DomainValidationResult(dom, DOMAIN_NO_MX, False, (), "NoAnswer")
+        except Exception as exc:
+            logger.debug(f"[Aggregator] MX lookup error for {dom}: {type(exc).__name__}")
+            res = DomainValidationResult(
+                dom, DOMAIN_DNS_ERROR, False, (), f"{type(exc).__name__}: {exc}"
+            )
+
+        self._mx_cache[dom] = res
+        return res
 
     async def aggregate(
-        self, candidate_results: List[EnrichmentResult]
+        self,
+        candidate_results: List[EnrichmentResult],
+        *,
+        known_bounces: Optional[Set[str]] = None,
+        require_provenance: Optional[bool] = None,
     ) -> tuple[Optional[EnrichmentResult], List[EnrichmentResult]]:
         """Deduplicates, validates, ranks, and selects the top email candidate.
 
@@ -112,13 +291,22 @@ class EmailCandidateAggregator:
         if not candidate_results:
             return None, []
 
+        enforce_prov = self._require_provenance if require_provenance is None else require_provenance
         valid_map: Dict[str, EnrichmentResult] = {}
 
         for item in candidate_results:
+            if is_fabricated_candidate(item):
+                logger.warning(f"[Aggregator] Rejecting fabricated candidate: {item.email!r}")
+                continue
+            if enforce_prov and not has_valid_provenance(item):
+                logger.warning(f"[Aggregator] Rejecting candidate without valid provenance URL: {item.email!r}")
+                continue
+
             email_clean = item.email.strip().lower()
 
-            # 1. Syntax check
-            if not _EMAIL_SYNTAX_REGEX.match(email_clean):
+            # 1. Mailbox-level validation (separate from domain MX check)
+            mbx = validate_mailbox_candidate(email_clean, known_bounces=known_bounces)
+            if not mbx.syntax_valid or mbx.confirmed_bounce:
                 continue
 
             # 2. Asset extension check
@@ -135,35 +323,55 @@ class EmailCandidateAggregator:
                 logger.debug(f"[Aggregator] Discarding platform address {email_clean}")
                 continue
 
+            enriched_item = item.with_provenance(
+                source_type=item.source_type or item.source_provider,
+                extractor_version=item.extractor_version or EXTRACTOR_VERSION,
+                metadata_updates={
+                    "mailbox_status": mbx.status,
+                    "role_category": mbx.role_category,
+                    "is_freemail": mbx.is_freemail,
+                    "domain_mx_status": DOMAIN_MX_NOT_CHECKED,
+                },
+            )
+
             # Deduplicate by email address, keeping the highest confidence score result
             if (
                 email_clean not in valid_map
-                or item.confidence_score > valid_map[email_clean].confidence_score
+                or enriched_item.confidence_score > valid_map[email_clean].confidence_score
             ):
-                valid_map[email_clean] = item
+                valid_map[email_clean] = enriched_item
 
         candidates = list(valid_map.values())
         if not candidates:
             return None, []
 
-        # 4. Optional MX verification check
+        # 4. Separate Domain/MX verification check (dnspython only, no A-record fallback)
         if self._verify_mx:
             verified_candidates = []
             for cand in candidates:
                 cand_domain = cand.email.split("@")[-1]
                 has_mx = await self._check_domain_has_mx(cand_domain)
+                dom_res = self._mx_cache.get(cand_domain.strip().lower().rstrip("."))
+                dom_status = dom_res.status if dom_res else (DOMAIN_MX_VALID if has_mx else DOMAIN_NO_MX)
                 if has_mx:
-                    verified_candidates.append(cand)
+                    verified_candidates.append(
+                        cand.with_provenance(
+                            metadata_updates={
+                                "domain_mx_status": dom_status,
+                                "mx_records": list(dom_res.mx_records) if dom_res else [],
+                            }
+                        )
+                    )
                 else:
-                    logger.debug(f"[Aggregator] Domain {cand_domain} failed MX lookup for {cand.email}")
+                    logger.debug(
+                        f"[Aggregator] Domain {cand_domain} failed MX lookup ({dom_status}) for {cand.email}"
+                    )
             candidates = verified_candidates
 
         if not candidates:
             return None, []
 
         # 5. Rank by effective score: provider trust x source quality x role.
-        #    confidence_score alone is a per-provider constant, so without
-        #    priority_weight a low-trust directory hit can outrank a website mailto:.
         ranked = sorted(candidates, key=self._effective_score, reverse=True)
         top_candidate = ranked[0]
 
@@ -192,40 +400,5 @@ class EmailCandidateAggregator:
         return cand.confidence_score * weight * self.role_multiplier(cand.email)
 
     async def _check_domain_has_mx(self, domain: str) -> bool:
-        if not domain or "." not in domain:
-            return False
-        if domain in self._mx_cache:
-            return self._mx_cache[domain]
-
-        loop = asyncio.get_event_loop()
-        try:
-            # 1. Authoritative check: does the domain publish an MX record?
-            try:
-                import dns.asyncresolver
-            except ImportError:
-                logger.debug(
-                    "[Aggregator] dnspython not installed; falling back to A-record "
-                    "resolution, which cannot prove the domain accepts mail."
-                )
-            else:
-                try:
-                    answers = await dns.asyncresolver.resolve(domain, "MX")
-                    self._mx_cache[domain] = bool(answers)
-                    return bool(answers)
-                except Exception as exc:
-                    # A real negative (NXDOMAIN / NoAnswer) — the domain takes no mail.
-                    logger.debug(f"[Aggregator] No MX for {domain}: {type(exc).__name__}")
-                    self._mx_cache[domain] = False
-                    return False
-
-            # 2. Fallback only when dnspython is absent: prove the domain at least exists.
-            # family/type must be keyword args here — asyncio's getaddrinfo takes
-            # only (host, port) positionally, unlike socket.getaddrinfo.
-            await loop.getaddrinfo(
-                domain, None, family=socket.AF_INET, type=socket.SOCK_STREAM
-            )
-            self._mx_cache[domain] = True
-            return True
-        except Exception:
-            self._mx_cache[domain] = False
-            return False
+        res = await self.validate_domain_mx(domain)
+        return res.has_mx

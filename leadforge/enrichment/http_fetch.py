@@ -32,7 +32,7 @@ async def fetch_page(url: str, timeout: float) -> Optional[str]:
         headers={"User-Agent": _USER_AGENT},
         timeout=timeout,
         follow_redirects=True,
-        verify=False,
+        verify=True,
     ) as client:
         resp = await client.get(url)
         if resp.status_code != 200:

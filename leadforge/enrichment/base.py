@@ -2,7 +2,14 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
+
+EXTRACTOR_VERSION = "leadforge-v2.0"
+
+FABRICATION_MARKERS = frozenset(
+    {"fabricated", "guessed", "pattern_inferred", "synthesized", "synthetic"}
+)
 
 
 # Domains that host many businesses' pages rather than belonging to one.
@@ -44,6 +51,35 @@ class EnrichmentResult:
     confidence_score: float
     discovery_context: str = "general"
     metadata: Optional[Dict[str, Any]] = None
+    source_type: str = ""
+    discovered_at_utc: str = ""
+    extractor_version: str = EXTRACTOR_VERSION
+
+    def with_provenance(
+        self,
+        *,
+        source_type: str | None = None,
+        discovered_at_utc: str | None = None,
+        extractor_version: str | None = None,
+        metadata_updates: Optional[Dict[str, Any]] = None,
+    ) -> "EnrichmentResult":
+        """Return a copy with explicit provenance and merged metadata."""
+        merged_meta = dict(self.metadata or {})
+        if metadata_updates:
+            merged_meta.update(metadata_updates)
+        return EnrichmentResult(
+            email=self.email,
+            source_provider=self.source_provider,
+            source_url=self.source_url,
+            confidence_score=self.confidence_score,
+            discovery_context=self.discovery_context,
+            metadata=merged_meta,
+            source_type=source_type if source_type is not None else (self.source_type or self.source_provider),
+            discovered_at_utc=discovered_at_utc
+            if discovered_at_utc is not None
+            else (self.discovered_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            extractor_version=extractor_version if extractor_version is not None else self.extractor_version,
+        )
 
 
 class BaseEnrichmentProvider(ABC):
