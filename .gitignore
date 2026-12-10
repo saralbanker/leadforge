@@ -41,4 +41,5 @@ leadforge.db-wal
 *.db-shm
 *.db-wal
 indiamart_sample.html
+graphify-out/
 
