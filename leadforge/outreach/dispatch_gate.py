@@ -94,6 +94,8 @@ def check_reconcile_state(
         return ["[5] reconcile_state.json missing or unreadable: run e1_reconcile.py"]
 
     errs: list[str] = []
+    if (truth / L.TRANSACTION_MARKER).exists():
+        errs.append("[5] unfinished truth publication requires recovery")
     age = now.astimezone(timezone.utc) - ts
     if age < -timedelta(minutes=5):
         errs.append("[5] reconcile_state.json is dated in the future (clock problem?)")

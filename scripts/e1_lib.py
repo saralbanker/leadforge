@@ -16,9 +16,12 @@ import io
 import json
 import os
 import re
+import shutil
 import ssl
+import stat
 import subprocess
 import time as _time
+import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from email.message import Message
@@ -77,6 +80,8 @@ ALLOWED_ATTEMPT_TRANSITIONS: dict[str | None, frozenset[str]] = {
     "reconciled_rejected": frozenset(),
 }
 RESERVATIONS_FILE = "reservations.jsonl"
+TRANSACTION_MARKER = ".leadforge_transaction.json"
+TRANSACTION_STAGING = ".leadforge_transactions"
 
 PERMANENT_DNC_REASONS = frozenset({
     "UNSUBSCRIBED", "UNSUBSCRIBE", "NEGATIVE_REPLY", "DSN_FAILED",
@@ -323,28 +328,107 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def atomic_publish_files(truth: Path, file_contents: dict[str, bytes]) -> None:
-    """Stage and fsync all target files in temp locations before replacing any target."""
-    truth = Path(truth)
-    staged: list[tuple[Path, Path]] = []
+def _sync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for rel, data in file_contents.items():
-            target = truth / rel
-            tmp = target.parent / f".tmp_{target.name}_{os.getpid()}_{len(staged)}"
-            with open(tmp, "wb") as f:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _transaction_hash(path: Path) -> str | None:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"transaction target is not a regular file: {path}")
+    return sha256_file(path) if path.exists() else None
+
+
+def recover_truth_publication(truth: Path) -> bool:
+    """Roll a prepared publication forward, never rolling back external evidence.
+
+    Caller must hold truth_lock. Unknown changes or damaged staged bytes stop recovery.
+    """
+    truth = Path(truth)
+    if not has_active_truth_lock(truth):
+        raise RuntimeError("truth publication recovery requires truth_lock")
+    marker = truth / TRANSACTION_MARKER
+    if not marker.exists():
+        return False
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    generation = record.get("generation", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", generation) or record.get("version") != 1:
+        raise ValueError("invalid truth publication marker")
+    stage = truth / TRANSACTION_STAGING / generation
+    entries = record.get("files")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("invalid truth publication files")
+    seen: set[str] = set()
+    pending: list[tuple[Path, Path]] = []
+    for entry in entries:
+        name = entry["name"]
+        if not isinstance(name, str) or Path(name).name != name or name in seen or name.startswith("."):
+            raise ValueError("invalid truth publication target")
+        seen.add(name)
+        target = truth / name
+        blob = stage / name
+        current = _transaction_hash(target)
+        before, after = entry["before"], entry["after"]
+        if not isinstance(after, str) or not _HEX64_RE.fullmatch(after):
+            raise ValueError("invalid staged publication hash")
+        if current == after:
+            continue
+        if current != before:
+            raise RuntimeError(f"publication conflict on {name}; evidence preserved for review")
+        if _transaction_hash(blob) != after:
+            raise RuntimeError(f"staged publication bytes unavailable or corrupt for {name}")
+        pending.append((blob, target))
+    for blob, target in pending:
+        os.replace(blob, target)
+        _sync_dir(truth)
+    marker.unlink()
+    _sync_dir(truth)
+    shutil.rmtree(stage, ignore_errors=True)
+    return True
+
+
+def atomic_publish_files(truth: Path, file_contents: dict[str, bytes]) -> None:
+    """Prepare a durable roll-forward journal before replacing any truth file."""
+    truth = Path(truth)
+    if not has_active_truth_lock(truth):
+        raise RuntimeError("truth publication requires truth_lock")
+    marker = truth / TRANSACTION_MARKER
+    if marker.exists():
+        raise RuntimeError("unfinished truth publication requires explicit recovery")
+    if not file_contents:
+        return
+    generation = uuid.uuid4().hex
+    stage_parent = truth / TRANSACTION_STAGING
+    stage_parent.mkdir(exist_ok=True)
+    _sync_dir(truth)
+    stage = stage_parent / generation
+    stage.mkdir(mode=0o700)
+    _sync_dir(stage_parent)
+    entries = []
+    try:
+        for name, data in file_contents.items():
+            if not isinstance(name, str) or Path(name).name != name or name.startswith("."):
+                raise ValueError(f"invalid truth publication target: {name!r}")
+            before = _transaction_hash(truth / name)
+            blob = stage / name
+            with open(blob, "xb") as f:
+                mode = stat.S_IMODE((truth / name).stat().st_mode) if before is not None else 0o600
+                os.fchmod(f.fileno(), mode)
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            staged.append((tmp, target))
-        for tmp, target in staged:
-            os.replace(tmp, target)
-    except Exception:
-        for tmp, _ in staged:
-            try:
-                tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
-        raise
+            entries.append({"name": name, "before": before, "after": hashlib.sha256(data).hexdigest()})
+        _sync_dir(stage)
+        record = {"version": 1, "generation": generation, "files": entries}
+        atomic_write_bytes(marker, (json.dumps(record, sort_keys=True) + "\n").encode("utf-8"))
+        _sync_dir(truth)
+        recover_truth_publication(truth)
+    finally:
+        if not marker.exists():
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def sha256_file(path) -> str:

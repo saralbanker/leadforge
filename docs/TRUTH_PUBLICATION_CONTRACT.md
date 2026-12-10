@@ -1,0 +1,9 @@
+# Truth publication: incremental contract
+
+This is an implementation checkpoint, not approval for live use. Reconciliation generation verification, stale scan handling, all writers, and dispatch/STOP coordination are not yet complete.
+
+Cooperating publishers hold the canonical `truth_lock` for the whole publication or recovery. They stage each intended top-level file in a private generation directory, fsync its bytes and directory, then atomically write and fsync `.leadforge_transaction.json`. The marker contains a unique generation, each target's previous hash (or absence), and intended hash. Only then may a target be replaced. Each replacement is followed by a truth-directory fsync. The marker is removed and the directory fsynced only after every target contains the intended bytes. A marker causes the current dispatch reconciliation check to refuse.
+
+After interruption, `recover_truth_publication` must run under the same lock. It first verifies every target is either the recorded old or intended version, and that every needed staged file has the intended hash. An unexpected target or corrupt staged file stops recovery, leaves the marker in place, and preserves the conflicting evidence for review. Otherwise recovery rolls forward; it never restores an older ledger over a confirmed event. Staging left behind before a marker was published has no authority.
+
+The lock is advisory and only coordinates participating applications; it does not prevent arbitrary local programs or external writers from bypassing it. Recovery does not prove the reconciliation scan was current, bind a reviewed proposal, validate an authorization generation, or make direct appends transactional. Those are mandatory outstanding Phase 1/2 work. No live truth repository should be changed while these contracts remain incomplete.
