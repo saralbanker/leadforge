@@ -1,9 +1,11 @@
+import os
 import smtplib
 import ssl
 import socket
 import threading
 import time
 import random
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -26,6 +28,48 @@ from leadforge.quarantine import raise_quarantined
 from leadforge.utils import get_logger
 
 logger = get_logger()
+
+
+class SendGateRefused(RuntimeError):
+    """Raised when an outbound send is attempted without valid V2 8-gate authorization."""
+
+
+class AmbiguousDeliveryError(RuntimeError):
+    """Raised when an SMTP send failed after the message may already have been accepted.
+
+    Never retry automatically. Persist AMBIGUOUS_OUTCOME and reconcile before any further send.
+    """
+
+
+@dataclass(frozen=True)
+class DispatchAuthorization:
+    """Authoritative 8-gate dispatch contract bound to cohort, launch_id, caps, and lock."""
+
+    cohort_id: str
+    launch_id: str
+    step: int
+    batch_id: str
+    attempt_id: str
+    list_sha256: str
+    template_sha256: str
+    expires_at_utc: datetime
+    stop_inactive: bool
+    dnc_and_prior_ok: bool
+    reconcile_fresh_and_clear: bool
+    attempt_lock_acquired: bool
+    caps_ok: bool
+    in_window_ok: bool
+    preflight_verified: bool = True
+
+
+def assert_send_permitted(cohort_id: Optional[str], launch_id: Optional[str] = None) -> None:
+    """Fail-closed gate: cohort_id, launch_id (when provided), and LEADFORGE_SEND_MODE=LIVE required."""
+    if not cohort_id or not str(cohort_id).strip():
+        raise SendGateRefused("send refused: cohort_id is required")
+    if os.environ.get("LEADFORGE_SEND_MODE") != "LIVE":
+        raise SendGateRefused("send refused: LEADFORGE_SEND_MODE is not LIVE")
+    if launch_id is not None and not str(launch_id).strip():
+        raise SendGateRefused("send refused: launch_id is required")
 
 
 class SMTPEmailDeliverer:
@@ -71,6 +115,20 @@ class SMTPEmailDeliverer:
             "is_configured": self.is_configured,
         }
 
+    def _sendmail_or_ambiguous(self, server: smtplib.SMTP, msg: Union[MIMEText, MIMEMultipart], to_email: str) -> None:
+        """Run server.sendmail once; classify ambiguous transport drops as AmbiguousDeliveryError."""
+        payload = msg.as_string()
+        try:
+            server.sendmail(self.from_email, to_email, payload)
+        except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused):
+            raise
+        except OSError as transport_err:
+            raise AmbiguousDeliveryError(
+                f"SMTP outcome unknown for {to_email}: {type(transport_err).__name__}: {transport_err}. "
+                "The message may have been accepted and will not be retried automatically. "
+                "Reconcile against the Sent folder before any further send."
+            ) from transport_err
+
     def _connect_and_send(self, msg: Union[MIMEText, MIMEMultipart], to_email: str) -> None:
         """Helper to manage single raw SMTP socket connection and sendmail execution."""
         logger.info(f"Connecting to SMTP server {self.host}:{self.port} (TLS: {self.use_tls})...")
@@ -82,7 +140,7 @@ class SMTPEmailDeliverer:
                 server.starttls(context=context)
                 server.ehlo()
                 server.login(self.username, self.password)
-                server.sendmail(self.from_email, to_email, msg.as_string())
+                self._sendmail_or_ambiguous(server, msg, to_email)
             finally:
                 try:
                     server.quit()
@@ -93,7 +151,7 @@ class SMTPEmailDeliverer:
                 server = smtplib.SMTP_SSL(self.host, int(self.port), timeout=self.timeout)
                 try:
                     server.login(self.username, self.password)
-                    server.sendmail(self.from_email, to_email, msg.as_string())
+                    self._sendmail_or_ambiguous(server, msg, to_email)
                 finally:
                     try:
                         server.quit()
@@ -103,12 +161,86 @@ class SMTPEmailDeliverer:
                 server = smtplib.SMTP(self.host, int(self.port), timeout=self.timeout)
                 try:
                     server.login(self.username, self.password)
-                    server.sendmail(self.from_email, to_email, msg.as_string())
+                    self._sendmail_or_ambiguous(server, msg, to_email)
                 finally:
                     try:
                         server.quit()
                     except Exception:
                         pass
+
+    def dispatch_authorized_email(
+        self,
+        *,
+        to_email: str,
+        subject: str,
+        body: str,
+        auth: DispatchAuthorization,
+        in_reply_to: Optional[str] = None,
+        references: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> str:
+        """Single authoritative V2 outbound path. Enforces all 8 dispatch gates; zero unsafe retries."""
+        if not isinstance(auth, DispatchAuthorization):
+            raise SendGateRefused("send refused: DispatchAuthorization object is required")
+        assert_send_permitted(auth.cohort_id, auth.launch_id)
+        if not auth.preflight_verified:
+            raise SendGateRefused("send refused: preflight not verified")
+        if not auth.stop_inactive:
+            raise SendGateRefused("send refused: STOP is active")
+        if not auth.dnc_and_prior_ok:
+            raise SendGateRefused("send refused: DNC or prior-contact check failed")
+        if not auth.reconcile_fresh_and_clear:
+            raise SendGateRefused("send refused: reconcile state stale or blocking_quarantine > 0")
+        if not auth.attempt_lock_acquired:
+            raise SendGateRefused("send refused: exclusive attempt lock not acquired")
+        if not auth.caps_ok:
+            raise SendGateRefused("send refused: batch or daily cap exceeded")
+        if not auth.in_window_ok:
+            raise SendGateRefused("send refused: outside authorized IST sending window")
+        check_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        if check_now >= auth.expires_at_utc.astimezone(timezone.utc):
+            raise SendGateRefused(f"send refused: launch_id {auth.launch_id} expired")
+
+        cfg = self.refresh_config()
+        if not cfg["is_configured"]:
+            raise ValueError("SMTP is not configured. Please define SMTP environment variables.")
+
+        msg = MIMEText(body, "plain", "utf-8")
+        msg["Subject"] = subject
+        msg["From"] = f"{self.from_name} <{self.from_email}>"
+        msg["To"] = to_email
+        msg["Date"] = formatdate(localtime=True)
+        msg["MIME-Version"] = "1.0"
+
+        domain = self.from_email.split("@")[-1] if "@" in self.from_email else "leadforge.ai"
+        msg_id = make_msgid(domain=domain)
+        msg["Message-ID"] = msg_id
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+        if references:
+            msg["References"] = references
+        if self.reply_to:
+            msg["Reply-To"] = self.reply_to
+        unsub_contact = self.reply_to or self.from_email
+        if unsub_contact:
+            msg["List-Unsubscribe"] = f"<mailto:{unsub_contact}?subject=unsubscribe>"
+            msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+
+        try:
+            self._connect_and_send(msg, to_email)
+            logger.info(
+                f"Authorized dispatch accepted for {to_email} (cohort={auth.cohort_id}, launch_id={auth.launch_id}, attempt={auth.attempt_id})"
+            )
+            return str(msg_id)
+        except AmbiguousDeliveryError:
+            raise
+        except smtplib.SMTPResponseException as resp_err:
+            code = getattr(resp_err, "smtp_code", 500)
+            if code < 400:
+                raise AmbiguousDeliveryError(
+                    f"SMTP outcome unknown for {to_email}: reply {code}. Reconcile against Sent folder."
+                ) from resp_err
+            raise
 
     def send_email(
         self,

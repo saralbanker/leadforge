@@ -28,6 +28,9 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "real_send_gate: tests verifying pre-live send gate controls",
+]
 
 [tool.uv]
 package = false
