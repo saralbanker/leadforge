@@ -105,12 +105,24 @@ def main(argv=None, source=None, truth=None):
         for (kind, value), v in new.items():
             print(f"  would add {kind},{value},{';'.join(v['reasons'])}")
         return 0
-    for (kind, value), v in new.items():
-        L.append_row(dnc_path, L.DNC_COLS, {"kind": kind, "value": value, "reason": ";".join(v["reasons"]),
-                                            "source": v["source"], "added_utc": now})
     if new:
-        L.git(truth, "add", "dnc.csv")
-        L.git(truth, "commit", "-q", "-m", f"dnc: seed {len(new)} rows ({n_email} email, {n_dom} domain)")
+        with L.truth_lock(truth, blocking=True, timeout_seconds=10.0):
+            existing_rows = L.read_rows(dnc_path)
+            existing_keys = {(r["kind"], r["value"].strip().lower()) for r in existing_rows}
+            to_add = [
+                {
+                    "kind": kind,
+                    "value": value,
+                    "reason": ";".join(v["reasons"]),
+                    "source": v["source"],
+                    "added_utc": now,
+                }
+                for (kind, value), v in new.items()
+                if (kind, value) not in existing_keys
+            ]
+            if to_add:
+                L.atomic_publish_files(truth, {"dnc.csv": L.render_csv_bytes(L.DNC_COLS, existing_rows + to_add)})
+                L.git_commit_owned(truth, ["dnc.csv"], f"dnc: seed {len(to_add)} rows ({n_email} email, {n_dom} domain)")
     return 0
 
 

@@ -12,10 +12,14 @@ import email
 import fcntl
 import hashlib
 import imaplib
+import io
 import json
 import os
 import re
+import ssl
 import subprocess
+import time as _time
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from email.message import Message
 from email.utils import getaddresses, parseaddr
@@ -46,11 +50,33 @@ DNC_COLS = ["kind", "value", "reason", "source", "added_utc"]
 
 EVENT_TYPES = {
     "REPLY", "UNSUBSCRIBE", "NEGATIVE_REPLY", "AMBIGUOUS_REPLY", "AUTO_REPLY",
-    "DSN_FAILED", "DSN_DELAYED", "DSN_OTHER", "UNMATCHED", "UNMATCHED_DSN",
-    "MANUAL_SENT",
+    "DSN_FAILED", "DSN_DELAYED", "DSN_OTHER", "UNCLASSIFIED_DSN",
+    "UNMATCHED", "UNMATCHED_DSN", "MANUAL_SENT",
 }
 REPLY_EVENT_TYPES = {"REPLY", "UNSUBSCRIBE", "NEGATIVE_REPLY", "AMBIGUOUS_REPLY"}
 STOP_EVENT_TYPES = {"DSN_FAILED"} | REPLY_EVENT_TYPES
+
+ATTEMPT_STATUSES = frozenset({
+    "initiated",
+    "accepted",
+    "ambiguous",
+    "failed",
+    "quarantined",
+    "reconciled_sent",
+    "reconciled_rejected",
+})
+UNRESOLVED_ATTEMPT_STATUSES = frozenset({"initiated", "ambiguous", "quarantined"})
+ALLOWED_ATTEMPT_TRANSITIONS: dict[str | None, frozenset[str]] = {
+    None: frozenset({"initiated"}),
+    "initiated": frozenset({"accepted", "ambiguous", "failed", "quarantined", "reconciled_sent", "reconciled_rejected"}),
+    "ambiguous": frozenset({"quarantined", "reconciled_sent", "reconciled_rejected"}),
+    "quarantined": frozenset({"reconciled_sent", "reconciled_rejected"}),
+    "accepted": frozenset({"reconciled_sent"}),
+    "failed": frozenset(),
+    "reconciled_sent": frozenset(),
+    "reconciled_rejected": frozenset(),
+}
+RESERVATIONS_FILE = "reservations.jsonl"
 
 PERMANENT_DNC_REASONS = frozenset({
     "UNSUBSCRIBED", "UNSUBSCRIBE", "NEGATIVE_REPLY", "DSN_FAILED",
@@ -134,7 +160,7 @@ def read_rows(path) -> list[dict[str, str]]:
 
 
 def read_attempts(path) -> list[dict[str, str]]:
-    """Read attempts.csv strictly; raises if missing or header malformed."""
+    """Read attempts.csv strictly; raises if missing, header malformed, or invalid state."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"{p} does not exist")
@@ -142,7 +168,152 @@ def read_attempts(path) -> list[dict[str, str]]:
         reader = csv.DictReader(f)
         if reader.fieldnames != ATTEMPTS_COLS:
             raise ValueError(f"{p.name}: header {reader.fieldnames!r} != expected {ATTEMPTS_COLS!r}")
-        return list(reader)
+        rows = list(reader)
+    for idx, r in enumerate(rows, start=2):
+        if any(r.get(c) is None for c in ATTEMPTS_COLS):
+            raise ValueError(f"{p.name}:{idx}: malformed row column count")
+        st = (r.get("status") or "").strip()
+        if st not in ATTEMPT_STATUSES:
+            raise ValueError(f"{p.name}:{idx}: unknown attempt status {st!r}")
+    return rows
+
+
+def validate_attempt_transition(prev_status: str | None, next_status: str) -> None:
+    """Enforce allowed attempt state machine transitions."""
+    if next_status not in ATTEMPT_STATUSES:
+        raise ValueError(f"unknown attempt status {next_status!r}")
+    allowed = ALLOWED_ATTEMPT_TRANSITIONS.get(prev_status, frozenset())
+    if next_status not in allowed:
+        raise ValueError(f"invalid attempt transition {prev_status!r} -> {next_status!r}")
+
+
+def latest_attempts_by_id(attempts: list[dict[str, str]]) -> dict[str, dict[str, str]]:
+    """Collapse attempt log by attempt_id, validating status transitions."""
+    latest: dict[str, dict[str, str]] = {}
+    for row in attempts:
+        aid = (row.get("attempt_id") or "").strip()
+        if not aid:
+            raise ValueError("attempts.csv: empty attempt_id")
+        prev = latest[aid]["status"] if aid in latest else None
+        validate_attempt_transition(prev, row["status"])
+        latest[aid] = row
+    return latest
+
+
+def load_reservations(truth=None) -> dict[str, dict[str, Any]]:
+    """Load reservations.jsonl keyed by attempt_id if present."""
+    p = (Path(truth) if truth else truth_dir()) / RESERVATIONS_FILE
+    if not p.exists():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        aid = (obj.get("attempt_id") or "").strip()
+        if not aid:
+            raise ValueError(f"{RESERVATIONS_FILE}:{idx}: missing attempt_id")
+        out[aid] = obj
+    return out
+
+
+class TruthLockBusyError(BlockingIOError):
+    """Raised when the shared truth repository lock is held by another process."""
+
+
+def truth_lock_path(truth) -> Path:
+    t = Path(truth)
+    git_dir = t / ".git"
+    if git_dir.is_dir():
+        return git_dir / "e1_send.lock"
+    return t / ".leadforge_truth.lock"
+
+
+@contextmanager
+def truth_lock(truth, *, blocking: bool = True, timeout_seconds: float = 10.0):
+    """Canonical cross-process lock coordinating dispatch, reconciliation, and decisions."""
+    lock_p = truth_lock_path(truth)
+    lock_p.parent.mkdir(parents=True, exist_ok=True)
+    f = open(lock_p, "a+", encoding="utf-8")
+    deadline = _time.monotonic() + max(0.0, float(timeout_seconds))
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if not blocking:
+                    raise TruthLockBusyError("truth repository lock is held by another process")
+                if _time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out after {timeout_seconds}s waiting for truth lock {lock_p}")
+                _time.sleep(0.02)
+        yield lock_p
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(f, fcntl.LOCK_UN)
+            except Exception:
+                pass
+        f.close()
+
+
+def render_csv_bytes(cols: list[str], rows: list[dict[str, Any]]) -> bytes:
+    """Validate columns and serialize CSV rows deterministically."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(cols)
+    for idx, row in enumerate(rows, start=1):
+        if set(row) != set(cols):
+            raise ValueError(
+                f"CSV row {idx} keys mismatch: missing={sorted(set(cols) - set(row))} "
+                f"extra={sorted(set(row) - set(cols))}"
+            )
+        writer.writerow([row[c] for c in cols])
+    return buf.getvalue().encode("utf-8")
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write bytes atomically via temp file + fsync + os.replace."""
+    path = Path(path)
+    tmp = path.parent / f".tmp_{path.name}_{os.getpid()}"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def atomic_publish_files(truth: Path, file_contents: dict[str, bytes]) -> None:
+    """Stage and fsync all target files in temp locations before replacing any target."""
+    truth = Path(truth)
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for rel, data in file_contents.items():
+            target = truth / rel
+            tmp = target.parent / f".tmp_{target.name}_{os.getpid()}_{len(staged)}"
+            with open(tmp, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            staged.append((tmp, target))
+        for tmp, target in staged:
+            os.replace(tmp, target)
+    except Exception:
+        for tmp, _ in staged:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
 
 
 def sha256_file(path) -> str:
@@ -561,12 +732,47 @@ def resolved_event_ids(truth=None) -> set[str]:
     """Event ids a human has cleared: `RESOLVED: <event_id> [note]` lines in decisions.md."""
     path = (Path(truth) if truth else truth_dir()) / "decisions.md"
     out = set()
+    if not path.exists():
+        return out
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.startswith("RESOLVED:"):
             rest = line.split(":", 1)[1].split()
             if rest:
                 out.add(norm_msgid(rest[0]))
     return out
+
+
+def resolved_attempt_decisions(truth=None) -> dict[str, tuple[str, str]]:
+    """Parse `RESOLVED_ATTEMPT: <attempt_id> <reconciled_sent|reconciled_rejected> [note]` lines."""
+    path = (Path(truth) if truth else truth_dir()) / "decisions.md"
+    out: dict[str, tuple[str, str]] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("RESOLVED_ATTEMPT:"):
+            parts = line.split(":", 1)[1].strip().split(None, 2)
+            if len(parts) >= 2 and parts[1] in ("reconciled_sent", "reconciled_rejected"):
+                out[parts[0]] = (parts[1], parts[2] if len(parts) > 2 else "")
+    return out
+
+
+def detect_cmp34_status(truth=None) -> str:
+    """Detect whether historical E1_STAGE1 Batch 2 uncertainty (CMP-34) applies and whether it is triaged."""
+    path = (Path(truth) if truth else truth_dir()) / "decisions.md"
+    if not path.exists():
+        return "NOT_APPLICABLE"
+    text = path.read_text(encoding="utf-8")
+    has_batch2 = False
+    has_resolution = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("LAUNCH:") and "E1_STAGE1" in s and "BATCH:2" in s:
+            has_batch2 = True
+        if s.startswith(("RESOLVED: CMP-34", "RESOLVED_CMP34:", "CMP34_DECISION:")):
+            has_resolution = True
+    if not has_batch2:
+        return "NOT_APPLICABLE"
+    return "RESOLVED_TRIAGED" if has_resolution else "UNRESOLVED_BLOCKING"
 
 
 # --- git (truth repo) -----------------------------------------------------------------------
@@ -576,6 +782,22 @@ def git(truth, *args, check=True) -> subprocess.CompletedProcess:
     if check and p.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {p.stderr.strip() or p.stdout.strip()}")
     return p
+
+
+def git_commit_owned(truth, paths: list[str], message: str) -> bool:
+    """Commit only the specified owned paths if any of them have uncommitted changes.
+
+    Returns True if a commit was created, False if all owned paths were already clean.
+    Never commits unrelated already-staged files.
+    """
+    if not paths or not (Path(truth) / ".git").exists():
+        return False
+    status = git(truth, "status", "--porcelain", "--", *paths).stdout.strip()
+    if not status:
+        return False
+    git(truth, "add", "--", *paths)
+    git(truth, "commit", "--only", "-q", "-m", message, "--", *paths)
+    return True
 
 
 def paths_clean_and_tracked(truth, paths) -> list[str]:
@@ -604,13 +826,45 @@ def imap_credentials(env_path=None):
 
 # --- mailbox (read-only by construction) ----------------------------------------------------
 
+def verified_tls_context() -> ssl.SSLContext:
+    """Return a strict TLS context enforcing certificate and hostname verification."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def _parse_imap_fetch_meta(meta: bytes) -> tuple[str | None, datetime | None]:
+    uid_m = re.search(rb"\bUID\s+(\d+)", meta or b"")
+    uid = uid_m.group(1).decode("ascii") if uid_m else None
+    internaldate: datetime | None = None
+    try:
+        tup = imaplib.Internaldate2tuple(meta)
+        if tup is not None:
+            internaldate = datetime.fromtimestamp(_time.mktime(tup), tz=timezone.utc)
+    except Exception:
+        internaldate = None
+    return uid, internaldate
+
+
 class ImapSource:
     """Protocol read-only IMAP client: uses EXAMINE (select readonly=True) + BODY.PEEK[]."""
 
-    def __init__(self, client=None, creds=None):
+    def __init__(self, client=None, creds=None, *, timeout: float = 30.0):
+        if timeout <= 0 or timeout > 120:
+            raise ValueError(f"IMAP timeout must be in (0, 120] seconds, got {timeout!r}")
+        self.timeout = float(timeout)
         if client is None:
             host, user, pw = creds or imap_credentials()
-            client = imaplib.IMAP4_SSL(host, 993)
+            host = (host or "").strip()
+            if not host:
+                raise ValueError("IMAP host must not be empty")
+            ctx = verified_tls_context()
+            client = imaplib.IMAP4_SSL(host, 993, ssl_context=ctx, timeout=self.timeout)
+            sock = getattr(client, "sock", None)
+            if sock is not None and hasattr(sock, "settimeout"):
+                sock.settimeout(self.timeout)
             client.login(user, pw)
         self.c = client
 
@@ -626,16 +880,23 @@ class ImapSource:
         typ, data = self.c.search(None, *criteria)
         if typ != "OK":
             raise RuntimeError(f"IMAP search failed in {folder!r}")
-        spec = ("BODY.PEEK[HEADER.FIELDS (" + " ".join(header_fields) + ")]") if header_fields else "BODY.PEEK[]"
+        body_spec = ("BODY.PEEK[HEADER.FIELDS (" + " ".join(header_fields) + ")]") if header_fields else "BODY.PEEK[]"
+        spec = f"(UID INTERNALDATE {body_spec})"
         out: list[Message] = []
         for num in (data[0] or b"").split():
-            typ, parts = self.c.fetch(num, f"({spec})")
+            typ, parts = self.c.fetch(num, spec)
             if typ != "OK":
                 raise RuntimeError(f"IMAP fetch failed in {folder!r} for message {num!r}")
-            raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
-            if raw is None:
+            pair = next((p for p in parts if isinstance(p, tuple) and len(p) >= 2), None)
+            if pair is None or pair[1] is None:
                 raise RuntimeError(f"IMAP fetch returned no data in {folder!r} for message {num!r}")
-            out.append(email.message_from_bytes(raw))
+            meta, raw = pair[0], pair[1]
+            uid, internaldate = _parse_imap_fetch_meta(meta if isinstance(meta, bytes) else b"")
+            msg = email.message_from_bytes(raw)
+            msg._imap_folder = folder  # type: ignore[attr-defined]
+            msg._imap_uid = uid  # type: ignore[attr-defined]
+            msg._imap_internaldate = internaldate  # type: ignore[attr-defined]
+            out.append(msg)
         return out
 
     def close(self):
@@ -671,24 +932,36 @@ def text_body(msg: Message) -> str:
 
 
 def parse_dsn(msg: Message):
-    """Parse a delivery-status notification, or return None if absent."""
+    """Parse a delivery-status notification preserving per-recipient blocks, or return None if absent."""
     ds = next((p for p in msg.walk() if p.get_content_type() == "message/delivery-status"), None)
     if ds is None:
         return None
     blocks = ds.get_payload()
     blocks = blocks if isinstance(blocks, list) else []
+    entries: list[dict[str, str]] = []
     actions, statuses, recipients = [], [], []
     for b in blocks:
         a = (b.get("Action") or "").strip().lower()
-        if a:
-            actions.append(a)
-            statuses.append((b.get("Status") or "").strip())
+        st = (b.get("Status") or "").strip()
+        diag = (b.get("Diagnostic-Code") or "").strip()
+        block_rcpts: list[str] = []
         for h in ("Final-Recipient", "Original-Recipient"):
             v = b.get(h)
             if v:
-                addr = v.split(";", 1)[-1].strip().lower()
+                addr = norm_addr(v.split(";", 1)[-1])
+                if addr and addr not in block_rcpts:
+                    block_rcpts.append(addr)
                 if addr and addr not in recipients:
                     recipients.append(addr)
+        if a:
+            actions.append(a)
+            statuses.append(st)
+        if a or block_rcpts or st:
+            if block_rcpts:
+                for addr in block_rcpts:
+                    entries.append({"recipient": addr, "action": a, "status": st, "diagnostic": diag})
+            elif a or st:
+                entries.append({"recipient": "", "action": a, "status": st, "diagnostic": diag})
     action = "failed" if "failed" in actions else ("delayed" if "delayed" in actions else (actions[0] if actions else ""))
     status = next((s for a, s in zip(actions, statuses) if a == action), "")
     msgids = []
@@ -704,4 +977,10 @@ def parse_dsn(msg: Message):
             mid = norm_msgid(m.get("Message-ID"))
             if mid and mid not in msgids:
                 msgids.append(mid)
-    return {"action": action, "status": status, "recipients": recipients, "original_msgids": msgids}
+    return {
+        "action": action,
+        "status": status,
+        "recipients": recipients,
+        "original_msgids": msgids,
+        "entries": entries,
+    }
