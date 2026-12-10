@@ -13,6 +13,7 @@ from leadforge.communication.classifier import LLMReplyClassifier, VALID_CLASSIF
 from leadforge.communication.optout import OptOutManager
 from leadforge.communication.repository import SQLiteCommunicationRepository
 from leadforge.database import append_event, get_db_connection
+from leadforge.quarantine import raise_quarantined
 from leadforge.utils import get_logger
 
 logger = get_logger()
@@ -56,7 +57,10 @@ class IMAPInboxMonitor:
         username: Optional[str] = None,
         password: Optional[str] = None,
     ):
-        self.repo = repository or SQLiteCommunicationRepository()
+        raise_quarantined(
+            "leadforge.communication.inbox.IMAPInboxMonitor",
+            "Legacy mutating IMAP inbox monitor is quarantined (P0-4); use read-only e1_reconcile.",
+        )
         self.classifier = classifier or LLMReplyClassifier()
         self.optout = optout_manager or OptOutManager(repository=self.repo)
         self._explicit_host = host
@@ -124,6 +128,7 @@ class IMAPInboxMonitor:
         Returns:
             Dict containing processed_count, counts per classification label, and list of message summaries.
         """
+        raise_quarantined("leadforge.communication.inbox.IMAPInboxMonitor.poll_inbox")
         counts = {label: 0 for label in VALID_CLASSIFICATIONS}
         processed_messages: List[Dict[str, Any]] = []
         known_senders = self._outreach_senders()

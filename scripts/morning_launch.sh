@@ -7,6 +7,8 @@
 #   2. An interactive Claude Code panel, opened only if a graphical session
 #      actually exists. A missing display must never block (1).
 set -uo pipefail
+echo "ERROR: QuarantinedExecutionPathError: scripts/morning_launch.sh is quarantined by LeadForge V2 recovery (P0-4)." >&2
+exit 78
 
 REPO=/mnt/data/rj/email_auto/leadforge
 LOGDIR="$REPO/logs/daily"

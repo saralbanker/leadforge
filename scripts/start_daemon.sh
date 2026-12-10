@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -e
+echo "ERROR: QuarantinedExecutionPathError: scripts/start_daemon.sh is quarantined by LeadForge V2 recovery (P0-4)." >&2
+exit 78
 
 DIR="/mnt/data/rj/email_auto/leadforge"
 cd "$DIR"

@@ -2,6 +2,7 @@
 
 import re
 from typing import List
+from leadforge.quarantine import raise_quarantined
 from leadforge.utils import get_logger
 
 logger = get_logger()
@@ -22,6 +23,10 @@ class CommunicationQualityValidator:
         Returns:
             Tuple of (is_valid: bool, list_of_validation_issues: List[str])
         """
+        raise_quarantined(
+            "leadforge.communication.validator.CommunicationQualityValidator.validate_email_content",
+            "Legacy communication validator is quarantined (P0-4).",
+        )
         issues: List[str] = []
 
         # 1. Non-empty check

@@ -5,6 +5,7 @@ import re
 import requests
 from typing import Dict, Any, Optional
 from leadforge.config import OLLAMA_API_URL
+from leadforge.quarantine import raise_quarantined
 from leadforge.utils import get_logger
 
 logger = get_logger()
@@ -36,6 +37,10 @@ class LocalLLMEmailWriter:
     """Generates personalized outbound copy using local Ollama (Llama 3.1 8B)."""
 
     def __init__(self, api_url: Optional[str] = None):
+        raise_quarantined(
+            "leadforge.communication.writer.LocalLLMEmailWriter",
+            "Legacy LLM email writer is quarantined (P0-4).",
+        )
         self._explicit_api_url = api_url
 
     def _get_settings(self):
@@ -74,6 +79,7 @@ class LocalLLMEmailWriter:
         Returns:
             Tuple of (subject, body_text)
         """
+        raise_quarantined("leadforge.communication.writer.LocalLLMEmailWriter.generate_outbound_draft")
         biz_name = context.get("name", "there")
         city = context.get("city", "your city")
         rating = context.get("rating", 0.0)
@@ -211,6 +217,7 @@ class LocalLLMEmailWriter:
         Returns:
             Tuple of (subject, body_text)
         """
+        raise_quarantined("leadforge.communication.writer.LocalLLMEmailWriter.generate_reply_draft")
         biz_name = context.get("name", "there")
         sanitized_inbound = sanitize_input_text(inbound_body)
         from_name = self.sender_name

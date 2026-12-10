@@ -10,6 +10,7 @@ from leadforge.outreach.deliverer import SMTPEmailDeliverer
 from leadforge.outreach.ramp import delivery_allowance
 from leadforge.repositories.settings import SettingsCache
 from leadforge.database import get_db_connection, append_event, uuidv7
+from leadforge.quarantine import raise_quarantined
 from leadforge.utils import get_logger
 
 logger = get_logger()
@@ -26,7 +27,10 @@ class FollowupSequencer:
         context_builder: Optional[BusinessContextBuilder] = None,
         deliverer: Optional[SMTPEmailDeliverer] = None,
     ):
-        self.repo = repository or SQLiteCommunicationRepository()
+        raise_quarantined(
+            "leadforge.communication.sequencer.FollowupSequencer",
+            "Legacy follow-up sequencer is quarantined (P0-4).",
+        )
         self.optout = optout_manager or OptOutManager(repository=self.repo)
         self.writer = writer or LocalLLMEmailWriter()
         self.context_builder = context_builder or BusinessContextBuilder()
@@ -42,6 +46,7 @@ class FollowupSequencer:
         Returns:
             List of successfully processed schedule IDs.
         """
+        raise_quarantined("leadforge.communication.sequencer.FollowupSequencer.process_due_followups")
         conn = get_db_connection()
         cursor = conn.cursor()
         settings_cache = SettingsCache()

@@ -28,6 +28,8 @@ import httpx
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 
+from leadforge.quarantine import raise_quarantined
+
 # Deliberately not 8000: that port is taken by an unrelated service on this
 # machine, and older orphaned LeadForge servers are still listening on 8010 and
 # 8099. Talking to the wrong app, or to a stale build, is worse than not running.
@@ -323,6 +325,10 @@ def report() -> None:
 
 
 def main() -> int:
+    raise_quarantined(
+        "scripts.daily_outreach.main",
+        "Legacy daily_outreach.py scheduler is quarantined (P0-4).",
+    )
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--pairs", type=int, default=4)
     ap.add_argument("--no-send", action="store_true")

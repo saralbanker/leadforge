@@ -22,6 +22,7 @@ from leadforge.outreach.quality import EmailQualityEngine
 from leadforge.repositories.settings import SettingsCache
 from leadforge.outreach.generator import compile_compliance_footer
 from leadforge.config import get_smtp_config
+from leadforge.quarantine import raise_quarantined
 
 
 def print_header(title: str) -> None:
@@ -214,6 +215,7 @@ def save_antigravity_drafts(drafts_list: list) -> int:
 
 def cmd_send_one(args) -> None:
     """Sends a single draft by ID immediately."""
+    raise_quarantined("scripts.antigravity_mail.cmd_send_one", "Legacy direct SMTP CLI is quarantined (P0-4).")
     draft_id = args.draft_id
     print_header(f"SENDING DRAFT {draft_id}")
     conn = get_db_connection()
@@ -261,6 +263,7 @@ def cmd_approve_all(args) -> None:
 
 def cmd_send_all(args) -> None:
     """Dispatches all APPROVED drafts via SMTP."""
+    raise_quarantined("scripts.antigravity_mail.cmd_send_all", "Legacy direct SMTP CLI is quarantined (P0-4).")
     print_header("STARTING TERMINAL SMTP BATCH DISPATCH")
     deliverer = SMTPEmailDeliverer()
     cfg = deliverer.refresh_config()
@@ -304,6 +307,7 @@ def cmd_test_smtp(args) -> None:
 
 
 def main() -> None:
+    raise_quarantined("scripts.antigravity_mail.main", "Legacy antigravity_mail CLI is quarantined (P0-4).")
     parser = argparse.ArgumentParser(description="Antigravity Mail: Direct Terminal Outreach CLI")
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 

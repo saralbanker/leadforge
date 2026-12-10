@@ -631,6 +631,12 @@ class SettingUpdateRequest(BaseModel):
 @app.put("/api/settings/{key}")
 async def update_setting(key: str, req: SettingUpdateRequest) -> Dict[str, Any]:
     """Update a single setting by key."""
+    from leadforge.quarantine import raise_quarantined
+
+    raise_quarantined(
+        "leadforge.server.update_setting",
+        "Legacy settings mutation route is quarantined (P0-4).",
+    )
     if key.startswith("opp.category_map."):
         raise HTTPException(
             status_code=400, detail="Category map settings are internal."
@@ -1757,16 +1763,12 @@ async def retry_draft(draft_id: str):
 
 def run_delivery_task(max_sends: Optional[int] = None) -> int:
     """Helper to execute the SMTP delivery queue."""
-    from leadforge.outreach.deliverer import SMTPEmailDeliverer
+    from leadforge.quarantine import raise_quarantined
 
-    try:
-        deliverer = SMTPEmailDeliverer()
-        sent = deliverer.send_approved_drafts(max_sends=max_sends)
-        logger.info(f"SMTP delivery finished. Sent: {sent} emails.")
-        return sent
-    except Exception as e:
-        logger.error(f"SMTP delivery error: {str(e)}")
-        return 0
+    raise_quarantined(
+        "leadforge.server.run_delivery_task",
+        "Legacy server outbound delivery is quarantined (P0-4).",
+    )
 
 
 @app.post("/api/outreach/deliver")
@@ -1780,6 +1782,12 @@ async def trigger_delivery(
     If wait=True, executes synchronously and returns the count of sent emails.
     If wait=False (default), dispatches in the background.
     """
+    from leadforge.quarantine import raise_quarantined
+
+    raise_quarantined(
+        "leadforge.server.trigger_delivery",
+        "POST /api/outreach/deliver is quarantined (P0-4).",
+    )
     if wait:
         sent = await asyncio.to_thread(run_delivery_task, max_sends)
         msg = f"SMTP delivery finished. Sent: {sent} emails."
@@ -1977,6 +1985,12 @@ async def get_communication_stats():
 @app.post("/api/outreach/replies/poll")
 async def poll_replies():
     """Polls IMAP inbox for new replies and bounces, ingests, classifies, and executes side effects."""
+    from leadforge.quarantine import raise_quarantined
+
+    raise_quarantined(
+        "leadforge.server.poll_replies",
+        "Legacy IMAP inbox poller route is quarantined (P0-4).",
+    )
     from leadforge.communication.inbox import IMAPInboxMonitor
     monitor = IMAPInboxMonitor()
     result = await asyncio.to_thread(monitor.poll_inbox)
@@ -1996,6 +2010,12 @@ def get_systemd_timer_path() -> Path:
 
 
 def write_systemd_timer_unit(time_hhmm: str) -> None:
+    from leadforge.quarantine import raise_quarantined
+
+    raise_quarantined(
+        "leadforge.server.write_systemd_timer_unit",
+        "Legacy systemd timer writer is quarantined (P0-4).",
+    )
     if not SCHEDULE_TIME_REGEX.match(time_hhmm):
         raise ValueError(f"Invalid schedule time format: {time_hhmm}")
     unit_content = (
@@ -2065,6 +2085,12 @@ def read_systemd_timer_status() -> Dict[str, Any]:
 
 def apply_systemd_schedule(time_hhmm: str, enabled: bool) -> Dict[str, Any]:
     """Writes unit file and reloads/starts/stops the timer via systemctl --user."""
+    from leadforge.quarantine import raise_quarantined
+
+    raise_quarantined(
+        "leadforge.server.apply_systemd_schedule",
+        "Legacy systemd schedule mutator is quarantined (P0-4).",
+    )
     try:
         write_systemd_timer_unit(time_hhmm)
         subprocess.run(
@@ -2207,6 +2233,12 @@ async def get_outreach_schedule():
 @app.post("/api/outreach/schedule")
 async def update_outreach_schedule(req: OutreachScheduleRequest):
     """Validates, persists, and applies the daily outreach schedule to systemd."""
+    from leadforge.quarantine import raise_quarantined
+
+    raise_quarantined(
+        "leadforge.server.update_outreach_schedule",
+        "POST /api/outreach/schedule is quarantined (P0-4).",
+    )
     # SECURITY: strict validation of time format BEFORE any file or subprocess interaction
     if not isinstance(req.time, str) or not SCHEDULE_TIME_REGEX.match(req.time):
         raise HTTPException(

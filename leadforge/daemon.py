@@ -33,6 +33,7 @@ from leadforge.normalizer import normalize_email, is_valid_recipient_email
 from leadforge.communication.sequencer import FollowupSequencer
 from leadforge.communication.inbox import IMAPInboxMonitor
 from leadforge.communication.telegram_notifier import send_telegram_alert
+from leadforge.quarantine import raise_quarantined
 from leadforge.utils import get_logger
 
 logger = get_logger()
@@ -71,6 +72,10 @@ class AutonomousOrvionEngine:
     """Autonomous coordinator managing discovery, email generation, delivery, and replies."""
 
     def __init__(self):
+        raise_quarantined(
+            "leadforge.daemon.AutonomousOrvionEngine",
+            "Legacy 24/7 autonomous daemon is quarantined (P0-4).",
+        )
         self.settings = SettingsCache()
         self.deliverer = SMTPEmailDeliverer()
         self.sequencer = FollowupSequencer()
@@ -474,6 +479,7 @@ class AutonomousOrvionEngine:
 
     def run_delivery_step(self):
         """Sends approved drafts within daylight window with randomized delays."""
+        raise_quarantined("leadforge.daemon.AutonomousOrvionEngine.run_delivery_step")
         if not is_daylight_sending_window():
             logger.debug("[Daemon] Outside daylight window (09:30 - 17:30 IST Mon-Fri). Skipping dispatch.")
             return
@@ -493,6 +499,7 @@ class AutonomousOrvionEngine:
 
     def run_followup_step(self):
         """Processes due follow-up emails (Touch 2 on Day 3, Touch 3 on Day 7)."""
+        raise_quarantined("leadforge.daemon.AutonomousOrvionEngine.run_followup_step")
         if not is_daylight_sending_window():
             return
         processed = self.sequencer.process_due_followups(max_batch=10)
@@ -501,6 +508,7 @@ class AutonomousOrvionEngine:
 
     def run_imap_poll_step(self):
         """Polls IMAP inbox every 15 minutes for prospect replies."""
+        raise_quarantined("leadforge.daemon.AutonomousOrvionEngine.run_imap_poll_step")
         now = time.time()
         if now - self._last_imap_poll < 900:  # 15 minutes
             return
@@ -514,6 +522,7 @@ class AutonomousOrvionEngine:
 
     async def run_loop(self, once: bool = False):
         """Main autonomous loop."""
+        raise_quarantined("leadforge.daemon.AutonomousOrvionEngine.run_loop")
         logger.info("=== Orvion Autonomous Lead & Cold Email Daemon Started ===")
         logger.info("Operating 24/7 | Gmail SMTP | Telegram Alerts Enabled")
 

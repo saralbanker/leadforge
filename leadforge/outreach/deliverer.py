@@ -22,6 +22,7 @@ from leadforge.config import (
     SMTP_CONFIGURED,
 )
 from leadforge.database import get_db_connection, append_event, uuidv7
+from leadforge.quarantine import raise_quarantined
 from leadforge.utils import get_logger
 
 logger = get_logger()
@@ -122,6 +123,10 @@ class SMTPEmailDeliverer:
         Returns:
             The RFC-compliant Message-ID header string.
         """
+        raise_quarantined(
+            "leadforge.outreach.deliverer.SMTPEmailDeliverer.send_email",
+            "Un-gated SMTP send is disabled; use authoritative 8-gate e1_send dispatch.",
+        )
         cfg = self.refresh_config()
         if not cfg["is_configured"]:
             raise ValueError("SMTP is not configured. Please define SMTP environment variables or configure Settings.")
@@ -199,6 +204,10 @@ class SMTPEmailDeliverer:
         Returns:
             Count of successfully delivered emails.
         """
+        raise_quarantined(
+            "leadforge.outreach.deliverer.SMTPEmailDeliverer.send_approved_drafts",
+            "Un-gated SQLite draft delivery is disabled; use authoritative 8-gate e1_send dispatch.",
+        )
         if not self._delivery_lock.acquire(blocking=False):
             logger.warning("SMTP email delivery is already in progress. Skipping duplicate execution.")
             return 0
