@@ -1,0 +1,33 @@
+[project]
+name = "leadforge"
+version = "0.2.0"
+description = "LeadForge B2B lead discovery, validation, and authorized outreach engine"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "beautifulsoup4>=4.12.3",
+    "dnspython>=2.6.1",
+    "fastapi>=0.110.0",
+    "httpx>=0.27.0",
+    "lxml>=5.2.0",
+    "openpyxl>=3.1.2",
+    "pandas>=2.2.0",
+    "playwright>=1.40.0",
+    "python-dotenv>=1.0.1",
+    "pyyaml>=6.0.1",
+    "requests>=2.31.0",
+    "uvicorn>=0.27.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.uv]
+package = false
