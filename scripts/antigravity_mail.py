@@ -288,22 +288,10 @@ def cmd_send_all(args) -> None:
 
 def cmd_test_smtp(args) -> None:
     """Verifies connection and authentication to Gmail SMTP."""
-    import smtplib, ssl
-    print_header("TESTING GMAIL SMTP CONNECTION")
-    cfg = get_smtp_config()
-    print(f"  Target Host: {cfg['host']}:{cfg['port']}")
-    print(f"  User:        {cfg['username']}")
-    try:
-        context = ssl.create_default_context()
-        server = smtplib.SMTP(cfg["host"], int(cfg["port"]), timeout=10)
-        server.ehlo()
-        server.starttls(context=context)
-        server.ehlo()
-        server.login(cfg["username"], cfg["password"])
-        server.quit()
-        print("  🟢 SUCCESS: Authenticated successfully with Gmail SMTP server!\n")
-    except Exception as e:
-        print(f"  🔴 FAILED: SMTP Connection/Auth Error: {e}\n")
+    raise_quarantined(
+        "scripts.antigravity_mail.cmd_test_smtp",
+        "Legacy SMTP login helper is quarantined (P0-4/R2).",
+    )
 
 
 def main() -> None:

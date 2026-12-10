@@ -154,24 +154,10 @@ def ensure_content_circuit_breaker() -> bool:
 def ensure_smtp() -> bool:
     """Authenticate without sending. A dead credential should stop the run
     before drafts are approved, not after."""
-    import smtplib
-    import ssl
-    from leadforge.config import get_smtp_config
-    cfg = get_smtp_config()
-    if not cfg.get("host") or not cfg.get("password"):
-        log("preflight", "SMTP not configured")
-        return False
-    try:
-        server = smtplib.SMTP(cfg["host"], int(cfg["port"]), timeout=20)
-        server.ehlo()
-        server.starttls(context=ssl.create_default_context())
-        server.ehlo()
-        server.login(cfg["username"], cfg["password"])
-        server.quit()
-        return True
-    except Exception as exc:
-        log("preflight", f"SMTP login failed: {type(exc).__name__}")
-        return False
+    raise_quarantined(
+        "scripts.daily_outreach.ensure_smtp",
+        "Legacy SMTP login helper is quarantined (P0-4/R2).",
+    )
 
 
 # ------------------------------------------------------------------ stages

@@ -5,27 +5,33 @@ Dry-run is the default: it renders what would be sent and writes nothing. `--liv
 `SEND <count>` confirmation plus valid post-recovery `LAUNCH_AUTH` in `decisions.md`.
 `LEADFORGE_SEND_MODE=LIVE` is set in-process only inside the dispatch loop and cleared in `finally`.
 
-Exit codes: 0 ok, 2 refused (pre-flight / confirmation / window / lock), 3 send or ledger failure.
+Exit codes: 0 ok, 2 refused (pre-flight / confirmation / window / lock / gate), 3 send or ledger failure.
 """
 
 from __future__ import annotations
 
 import argparse
-import fcntl
-import json
 import os
 import random
 import re
+import smtplib
 import sys
 import time as _time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from email.utils import make_msgid
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPTS_DIR.parent
+for _p in (str(_REPO_ROOT), str(_SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 import e1_lib as L  # noqa: E402
+from leadforge.outreach import dispatch_gate as DG  # noqa: E402
 
 COHORT_RE = re.compile(r"^E[01][A-Za-z0-9_]*$")
 LIST_COLS = [
@@ -72,13 +78,7 @@ class Planned:
 # --- loading and pre-flight -----------------------------------------------------------------
 
 def cohort_paths(cohort: str) -> dict:
-    return {
-        "md": f"cohorts/{cohort}.md",
-        "list": f"cohorts/{cohort}.list.csv",
-        1: f"templates/{cohort}_T1.txt",
-        2: f"templates/{cohort}_T2.txt",
-        3: f"templates/{cohort}_T3.txt",
-    }
+    return DG.cohort_paths(cohort)
 
 
 def preflight(
@@ -115,29 +115,16 @@ def _preflight(truth: Path, cohort: str, now: datetime, live: bool, app_root: Pa
     if missing:
         return None, errors + [f"[1] missing files: {missing}"]
 
+    # 2. Load immutable bytes, parse freeze & templates, verify hashes on exact same bytes
     try:
-        fz = L.parse_freeze(truth / paths["md"])
+        fz, rows, templates, hashes, asset_errs = DG.load_immutable_cohort_assets(truth, cohort)
     except L.FreezeError as e:
         return None, errors + [f"[2] {e}"]
-    if fz["cohort"] != cohort:
-        errors.append(f"[2] freeze block says cohort {fz['cohort']!r}, not {cohort!r}")
-
-    # 2. Hashes
-    for key, p in (("list_sha256", paths["list"]), ("t1_sha256", paths[1]), ("t2_sha256", paths[2]), ("t3_sha256", paths[3])):
-        actual = L.sha256_file(truth / p)
-        if actual != fz[key]:
-            errors.append(f"[2] sha256 mismatch for {p}: file {actual[:12]}… != frozen {fz[key][:12]}…")
-
-    rows = L.read_rows(truth / paths["list"])
-    if len(rows) != fz["n"]:
-        errors.append(f"[3] list has {len(rows)} rows, freeze says n={fz['n']}")
+    errors += asset_errs
 
     # 4. STOP kill-switch
     if L.stop_active(truth):
         errors.append("[4] STOP is active in decisions.md")
-
-    # 5. Reconcile state freshness & blocking_quarantine
-    errors += _check_reconcile_state(truth, fz, now)
 
     # 6. List validation against permanent DNC + 5.x.x bounce events
     dnc_rows = L.effective_dnc(L.load_dnc(truth), cohort, truth)
@@ -148,65 +135,41 @@ def _preflight(truth: Path, cohort: str, now: datetime, live: bool, app_root: Pa
     if live:
         errors += _check_gate_hygiene(app_root, environ)
 
-    templates = {s: (truth / paths[s]).read_text(encoding="utf-8") for s in (1, 2, 3)}
-    if not templates[1].startswith("Subject:"):
-        errors.append(f"[2] {paths[1]} must start with a 'Subject:' line")
-    for s in (2, 3):
-        if templates[s].startswith("Subject:"):
-            errors.append(f"[2] {paths[s]} must not have a Subject line (T2/T3 use 'Re: ' + T1 subject)")
-
-    hashes = {s: fz[f"t{s}_sha256"] for s in (1, 2, 3)}
     c = Cohort(cohort, fz, rows, templates, hashes, paths)
+    sends = L.read_rows(truth / "sends.csv")
+    reservations = L.load_reservations(truth)
 
-    # 8. Post-recovery explicit launch authorization bound to hashes/caps/expiry
+    # 8. Post-recovery explicit launch authorization bound to hashes/caps/expiry/reconcile/window
+    auth_rec: dict | None = None
     try:
-        sends = L.read_rows(truth / "sends.csv")
-        planned, _ = plan_sends(c, sends, events, dnc_rows, now, attempts=attempts)
+        seed_exc = L.load_seed_exceptions(truth) if cohort.startswith("E0") else set()
+        planned, _ = plan_sends(c, sends, events, dnc_rows, now, attempts=attempts, seed_exceptions=seed_exc)
         steps_needed = sorted({item.step for item in planned}) or [1]
         for stage in steps_needed:
-            if not L.launch_authorised(
+            matched, reason = L.validate_launch_authorization(
                 cohort,
-                step=stage,
-                truth=truth,
-                now=now,
+                stage,
                 list_sha256=fz["list_sha256"],
                 template_hashes=hashes,
-            ):
-                _, reason = L.validate_launch_authorization(
-                    cohort,
-                    stage,
-                    list_sha256=fz["list_sha256"],
-                    template_hashes=hashes,
-                    truth=truth,
-                    now=now,
-                )
+                truth=truth,
+                now=now,
+                sender=fz["sender"],
+            )
+            if matched is None:
                 errors.append(f"[8] launch authorization failed for T{stage}: {reason}")
+            elif auth_rec is None:
+                auth_rec = matched
     except Exception as e:
         errors.append(f"[8] could not determine planned stages for authorization: {type(e).__name__}: {e}")
+
+    # 5. Reconcile state freshness & blocking_quarantine (allowing active batch sends if matched)
+    errors += DG.check_reconcile_state(truth, fz, now, active_auth=auth_rec, reservations=reservations, sends=sends)
 
     return c, errors
 
 
-def _check_reconcile_state(truth: Path, fz: dict, now: datetime) -> list[str]:
-    try:
-        st = json.loads((truth / "reconcile_state.json").read_text(encoding="utf-8"))
-        ts = datetime.strptime(st["ts_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except Exception:
-        return ["[5] reconcile_state.json missing or unreadable: run e1_reconcile.py"]
-    errs: list[str] = []
-    age = now.astimezone(timezone.utc) - ts
-    if age < -timedelta(minutes=5):
-        errs.append("[5] reconcile_state.json is dated in the future (clock problem?)")
-    if age > timedelta(hours=fz["max_reconcile_age_hours"]):
-        errs.append(f"[5] reconcile is stale ({age} old; max {fz['max_reconcile_age_hours']} h)")
-    if st.get("mismatches") != []:
-        errs.append(f"[5] reconcile reports {len(st.get('mismatches') or [])} mismatch(es)")
-    if st.get("blocking_quarantine") != 0:
-        errs.append(f"[5] reconcile reports blocking_quarantine={st.get('blocking_quarantine')}")
-    newer = [r for r in L.read_rows(truth / "sends.csv") if r["ts_utc"] > st["ts_utc"]]
-    if newer:
-        errs.append(f"[5] {len(newer)} send(s) in sends.csv are newer than the last reconcile: run e1_reconcile.py")
-    return errs
+def _check_reconcile_state(truth: Path, fz: dict, now: datetime, *, active_auth=None, reservations=None, sends=None) -> list[str]:
+    return DG.check_reconcile_state(truth, fz, now, active_auth=active_auth, reservations=reservations, sends=sends)
 
 
 def validate_list(rows, dnc_rows, events=None) -> list[str]:
@@ -251,7 +214,6 @@ def _check_gate_hygiene(app_root: Path, environ) -> list[str]:
     for p in targets:
         try:
             if p.is_file() and "LEADFORGE_SEND_MODE" in p.read_text(encoding="utf-8"):
-                # Allow LEADFORGE_SEND_MODE=DRY_RUN in .env, reject LIVE anywhere on disk
                 for line in p.read_text(encoding="utf-8").splitlines():
                     if "LEADFORGE_SEND_MODE" in line and "LIVE" in line and not line.lstrip().startswith("#"):
                         errs.append(f"[7] {p} sets LEADFORGE_SEND_MODE=LIVE")
@@ -280,29 +242,7 @@ def split_t1(template: str) -> tuple[str, str]:
 # --- due logic & attempt locking ------------------------------------------------------------
 
 def _unresolved_attempt_keys(attempts: list[dict], sends: list[dict]) -> tuple[set, set, set]:
-    """Return (unresolved_addrs, unresolved_businesses, locked_attempt_keys)."""
-    latest_attempt: dict[str, dict] = {}
-    for attempt in attempts:
-        latest_attempt[attempt["attempt_id"]] = attempt
-    resolved_acceptances = {
-        (r["cohort"], r["business_id"], str(r["step"]), L.norm_addr(r["recipient"]))
-        for r in sends
-    }
-    locked_attempts = [
-        r for r in latest_attempt.values()
-        if r["status"] in ("initiated", "ambiguous")
-        or (
-            r["status"] == "accepted"
-            and (r["cohort"], r["business_id"], str(r["step"]), L.norm_addr(r["recipient"])) not in resolved_acceptances
-        )
-    ]
-    unresolved_addrs = {L.norm_addr(r["recipient"]) for r in locked_attempts}
-    unresolved_biz = {r["business_id"] for r in locked_attempts}
-    locked_keys = {
-        (r["cohort"], str(r["step"]), r["business_id"], L.norm_addr(r["recipient"]))
-        for r in locked_attempts
-    }
-    return unresolved_addrs, unresolved_biz, locked_keys
+    return DG.unresolved_attempt_keys(attempts, sends)
 
 
 def plan_sends(
@@ -314,87 +254,55 @@ def plan_sends(
     limit: int | None = None,
     attempts: list[dict] | None = None,
     max_t1_cap: int = 5,
+    *,
+    seed_exceptions: set[str] | frozenset[str] = frozenset(),
+    auth_rec: dict | None = None,
+    reservations: dict | None = None,
 ) -> tuple[list[Planned], list[tuple[str, str]]]:
-    """Pure planner. Separates permanent DNC from prior-contact T1 exclusion."""
+    """Pure planner using canonical eligibility and cumulative IST/batch caps."""
     attempts = [] if attempts is None else attempts
     fz = c.fz
-    tz = ZoneInfo(fz["tz"])
-    today = now.astimezone(tz).date()
-    mine = [r for r in sends if r["cohort"] == c.id and r["step"] in ("1", "2", "3")]
-
-    def ist_date(ts: str):
-        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone(tz).date()
-
-    t1_today = sum(1 for r in mine if r["step"] == "1" and ist_date(r["ts_utc"]) == today)
-    all_today = sum(1 for r in mine if ist_date(r["ts_utc"]) == today)
-    t1_today = max(t1_today, _t1_attempt_count_today(attempts, sends, now, tz))
-    effective_t1_cap = (
-        min(max_t1_cap, int(fz.get("t1_per_day", max_t1_cap)))
-        if c.id.startswith("E1")
-        else int(fz.get("t1_per_day", max_t1_cap))
+    all_today, t1_today = DG.cumulative_daily_counts_ist(attempts, sends, now=now, cohort_id=c.id)
+    effective_daily_cap = (
+        min(int(fz["total_per_day"]), int(auth_rec["daily_cap"]))
+        if auth_rec is not None
+        else int(fz["total_per_day"])
     )
+    effective_t1_cap = (
+        min(max_t1_cap, int(fz.get("t1_per_day", max_t1_cap)), effective_daily_cap)
+        if c.id.startswith("E1")
+        else min(int(fz.get("t1_per_day", max_t1_cap)), effective_daily_cap)
+    )
+    remaining_batch = None
+    if auth_rec is not None:
+        used_batch = DG.cumulative_batch_count(
+            attempts,
+            sends,
+            reservations or {},
+            cohort_id=c.id,
+            launch_id=auth_rec["launch_id"],
+            batch_id=str(auth_rec["batch_id"]),
+            issued_at_utc=auth_rec["issued_at_utc"],
+        )
+        remaining_batch = max(0, int(auth_rec["max_batch_cap"]) - used_batch)
 
-    unresolved_addrs, unresolved_biz, _ = _unresolved_attempt_keys(attempts, sends)
-    stopped = {e["business_id"] for e in events if e["event_type"] in L.STOP_EVENT_TYPES and e["business_id"]}
-    prior_sent_addrs = {
-        r["value"] for r in dnc_rows
-        if r["kind"] == "email" and not L.is_permanent_dnc_row(r) and "PRIOR_SENT" in L.dnc_reasons(r)
-    }
-
+    mine = [r for r in sends if r["cohort"] == c.id and r["step"] in ("1", "2", "3")]
     skips: list[tuple[str, str]] = []
     candidates = []
     for order, row in enumerate(c.rows):
         biz = row["business_id"]
-        addr = L.norm_addr(row["email"])
-        if addr in unresolved_addrs or biz in unresolved_biz:
-            skips.append((biz, "unresolved initiated/ambiguous attempt; reconcile/triage required"))
-            continue
-        perm_hit = L.permanent_dnc_hit(addr, dnc_rows, events=events)
-        if perm_hit:
-            skips.append((biz, f"DNC {perm_hit['kind']} {perm_hit['value']}"))
-            continue
-        if biz in stopped:
-            skips.append((biz, f"stop event recorded ({', '.join(sorted(L.STOP_EVENT_TYPES))})"))
-            continue
-        other = [
-            r for r in sends
-            if (r["business_id"] == biz and L.norm_addr(r["recipient"]) != addr and r["cohort"] not in ("PRE",))
-            or (
-                r["business_id"] != biz
-                and not L.is_freemail(L.addr_domain(addr))
-                and L.addr_domain(r["recipient"]) == L.addr_domain(addr)
-            )
-        ]
-        if other:
-            skips.append((biz, f"already contacted at a different address or same domain ({other[0]['recipient']})"))
-            continue
         done = sorted((r for r in mine if r["business_id"] == biz), key=lambda r: int(r["step"]))
         step = (int(done[-1]["step"]) + 1) if done else 1
-        if step == 1 and not c.id.startswith("E0"):
-            prior = next(
-                (
-                    r for r in sends
-                    if r["cohort"] != c.id
-                    and (L.norm_addr(r["recipient"]) == addr or (r["business_id"] and r["business_id"] == biz))
-                ),
-                None,
-            )
-            if prior:
-                skips.append((biz, f"prior contact in cohort {prior['cohort']} ({prior['recipient']})"))
-                continue
-            if addr in prior_sent_addrs:
-                skips.append((biz, f"prior contact in sent_mailbox ({addr})"))
-                continue
         if step > 3:
             continue
-        if step == 1:
-            if today < fz["start_date"]:
-                continue
-        else:
-            t1 = ist_date(done[0]["ts_utc"])
-            offset = fz["t2_offset_days"] if step == 2 else fz["t3_offset_days"]
-            if today < L.first_window_day_on_or_after(t1 + timedelta(days=offset), fz):
-                continue
+        reason = DG.candidate_ineligibility_reason(
+            c.id, fz, row, step, sends, events, dnc_rows, attempts, now, seed_exceptions=seed_exceptions
+        )
+        if reason is not None:
+            # Preserve clean skip for future start_date / follow-up offsets without noisy skip line
+            if not (reason.startswith("before cohort start_date") or reason.startswith("follow-up T")):
+                skips.append((biz, reason))
+            continue
         candidates.append((-step, order, row, step, done))
 
     candidates.sort(key=lambda x: (x[0], x[1]))
@@ -402,7 +310,9 @@ def plan_sends(
     for _, _, row, step, done in candidates:
         if limit is not None and len(plan) >= limit:
             break
-        if all_today + len(plan) >= fz["total_per_day"]:
+        if remaining_batch is not None and len(plan) >= remaining_batch:
+            break
+        if all_today + len(plan) >= effective_daily_cap:
             break
         if step == 1 and t1_today + sum(1 for p in plan if p.step == 1) >= effective_t1_cap:
             continue
@@ -420,25 +330,8 @@ def plan_sends(
 
 
 def _t1_attempt_count_today(attempts: list[dict], sends: list[dict], now: datetime, tz: ZoneInfo) -> int:
-    today = now.astimezone(tz).date()
-
-    def ist_date(ts: str):
-        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone(tz).date()
-
-    attempt_ids_by_key: dict[tuple[str, str], set[str]] = {}
-    for r in attempts:
-        if r["step"] == "1" and not r["cohort"].startswith("E0") and ist_date(r["ts_utc"]) == today:
-            attempt_ids_by_key.setdefault((r["cohort"], L.norm_addr(r["recipient"])), set()).add(r["attempt_id"])
-    legacy_send_counts: dict[tuple[str, str], int] = {}
-    for r in sends:
-        if r["step"] == "1" and not r["cohort"].startswith("E0") and ist_date(r["ts_utc"]) == today:
-            key = (r["cohort"], L.norm_addr(r["recipient"]))
-            legacy_send_counts[key] = legacy_send_counts.get(key, 0) + 1
-    legacy_unmatched = sum(
-        max(0, count - len(attempt_ids_by_key.get(key, set())))
-        for key, count in legacy_send_counts.items()
-    )
-    return sum(len(ids) for ids in attempt_ids_by_key.values()) + legacy_unmatched
+    _, e1_t1 = DG.cumulative_daily_counts_ist(attempts, sends, now=now, cohort_id="")
+    return e1_t1
 
 
 def _append_attempt(truth: Path, attempt: dict, status: str, now: datetime, message_id: str = "", error=None, deliverer=None) -> None:
@@ -468,14 +361,15 @@ def _append_attempt(truth: Path, attempt: dict, status: str, now: datetime, mess
 
 
 def _git_publish(truth: Path, n: int) -> None:
-    """Commit sends.csv and attempts.csv locally. Never pushes remotely."""
+    """Commit owned send ledgers locally. Never pushes remotely or sweeps unrelated staged files."""
+    owned = [p for p in ("sends.csv", "attempts.csv", L.RESERVATIONS_FILE) if (truth / p).exists()]
     try:
-        L.git(truth, "add", "sends.csv", "attempts.csv")
-        L.git(truth, "commit", "-q", "-m", f"sends: {n} accepted")
+        committed = L.git_commit_owned(truth, owned, f"sends: {n} accepted")
     except RuntimeError as e:
         print(f"WARNING: could not commit sends.csv/attempts.csv: {e}")
         return
-    print("committed sends.csv and attempts.csv locally (not pushed)")
+    if committed:
+        print("committed sends.csv and attempts.csv locally (not pushed)")
 
 
 def main(
@@ -505,17 +399,7 @@ def main(
     app_root = Path(app_root) if app_root else L.APP_ROOT
     rand = rand or random.Random()
 
-    lock_file = None
-    if args.live:
-        lock_file = open(truth / ".git" / "e1_send.lock", "w", encoding="utf-8")
-        try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock_file.close()
-            print("REFUSED: another live e1_send run holds the lock; nothing sent.")
-            return 2
-
-    try:
+    def _run_unlocked() -> int:
         c, errors = preflight(truth, args.cohort, now_fn(), args.live, app_root)
         auth_warnings = [e for e in errors if e.startswith("[8]")]
         blocking_errors = errors if args.live else [e for e in errors if not e.startswith("[8]")]
@@ -529,8 +413,32 @@ def main(
         attempts = L.read_attempts(truth / "attempts.csv")
         events = L.read_rows(truth / "events.csv")
         dnc_rows = L.effective_dnc(L.load_dnc(truth), args.cohort, truth)
+        seed_exc = L.load_seed_exceptions(truth) if args.cohort.startswith("E0") else set()
+        reservations = L.load_reservations(truth)
+        auth_for_plan = None
+        if args.live:
+            auth_for_plan, _ = L.validate_launch_authorization(
+                c.id,
+                1,
+                list_sha256=c.fz["list_sha256"],
+                template_hashes=c.template_hashes,
+                truth=truth,
+                now=now_fn(),
+                sender=c.fz["sender"],
+            )
         try:
-            plan, skips = plan_sends(c, sends, events, dnc_rows, now_fn(), args.limit, attempts=attempts)
+            plan, skips = plan_sends(
+                c,
+                sends,
+                events,
+                dnc_rows,
+                now_fn(),
+                args.limit,
+                attempts=attempts,
+                seed_exceptions=seed_exc,
+                auth_rec=auth_for_plan,
+                reservations=reservations,
+            )
         except Refused as e:
             print(f"REFUSED. Nothing was sent or written:\n  {e}")
             return 2
@@ -563,11 +471,10 @@ def main(
 
         if str(app_root) not in sys.path:
             sys.path.insert(0, str(app_root))
-        from leadforge.outreach.deliverer import DispatchAuthorization, SMTPEmailDeliverer
+        from leadforge.outreach.deliverer import DispatchAuthorization, SMTPEmailDeliverer, SendGateRefused
 
-        if deliverer_factory is None:
-            deliverer_factory = SMTPEmailDeliverer
-        deliverer = deliverer_factory()
+        factory = deliverer_factory or SMTPEmailDeliverer
+        deliverer = factory()
         configured_from = L.norm_addr(getattr(deliverer, "from_email", ""))
         if configured_from != fz["sender"]:
             print(f"REFUSED: configured SMTP sender {configured_from!r} != frozen sender {fz['sender']!r}; nothing sent.")
@@ -577,60 +484,106 @@ def main(
         os.environ["LEADFORGE_SEND_MODE"] = "LIVE"
         try:
             for i, p in enumerate(plan):
+                # Enforce persistent pacing across process restarts before checking gates
+                current_attempts = L.read_attempts(truth / "attempts.csv")
+                current_sends = L.read_rows(truth / "sends.csv")
+                lo, hi = fz["send_delay_seconds"]
+                last_ts = DG.last_outbound_ts(current_attempts, current_sends)
+                if last_ts is not None and lo > 0:
+                    elapsed = (now_fn().astimezone(timezone.utc) - last_ts).total_seconds()
+                    if 0 <= elapsed < lo:
+                        sleep_fn(lo - elapsed)
+
                 now = now_fn()
-                # Atomic 8-gate dispatch-time verification
+                # Re-read immutable cohort assets + all mutable truth state fresh after confirmation/pacing
                 if L.stop_active(truth):
                     print("STOP became active; halting.")
                     break
+                cur_fz, cur_rows, _cur_tpls, cur_hashes, asset_errs = DG.load_immutable_cohort_assets(truth, c.id)
+                if asset_errs or cur_fz["list_sha256"] != fz["list_sha256"] or cur_hashes[p.step] != p.template_sha256:
+                    print("Cohort assets changed or corrupted during run; halting.")
+                    return 2
+
                 auth_rec, auth_err = L.validate_launch_authorization(
                     c.id,
                     p.step,
-                    list_sha256=fz["list_sha256"],
-                    template_hashes=c.template_hashes,
+                    list_sha256=cur_fz["list_sha256"],
+                    template_hashes=cur_hashes,
                     truth=truth,
                     now=now,
+                    sender=cur_fz["sender"],
                 )
                 if auth_rec is None:
                     print(f"AUTHORIZATION INVALID at dispatch boundary: {auth_err}; halting.")
                     return 2
-                if not L.in_window(now, fz):
+                if not L.in_window(now, cur_fz):
                     print("send window closed; halting.")
                     break
+
                 current_dnc = L.effective_dnc(L.load_dnc(truth), c.id, truth)
                 current_events = L.read_rows(truth / "events.csv")
-                if L.permanent_dnc_hit(p.row["email"], current_dnc, events=current_events):
-                    print(f"Permanent DNC hit for {p.row['business_id']}; halting.")
-                    return 3
-                reconcile_errs = _check_reconcile_state(truth, fz, now)
+                current_attempts = L.read_attempts(truth / "attempts.csv")
+                current_sends = L.read_rows(truth / "sends.csv")
+                current_reservations = L.load_reservations(truth)
+                current_seed_exc = L.load_seed_exceptions(truth) if c.id.startswith("E0") else set()
+
+                reconcile_errs = DG.check_reconcile_state(
+                    truth, cur_fz, now, active_auth=auth_rec, reservations=current_reservations, sends=current_sends
+                )
                 if reconcile_errs:
                     print(f"Reconcile gate failed at dispatch boundary: {reconcile_errs[0]}; halting.")
                     return 2
 
-                current_attempts = L.read_attempts(truth / "attempts.csv")
-                current_sends = L.read_rows(truth / "sends.csv")
-                _, _, locked_keys = _unresolved_attempt_keys(current_attempts, current_sends)
+                # Full fresh candidate eligibility re-check (prevents TOCTOU during confirmation!)
+                inelig = DG.candidate_ineligibility_reason(
+                    c.id,
+                    cur_fz,
+                    p.row,
+                    p.step,
+                    current_sends,
+                    current_events,
+                    current_dnc,
+                    current_attempts,
+                    now,
+                    seed_exceptions=current_seed_exc,
+                )
+                if inelig is not None:
+                    print(f"REFUSED at dispatch boundary for {p.row['business_id']}: {inelig}")
+                    return 2
+
+                _, _, locked_keys = DG.unresolved_attempt_keys(current_attempts, current_sends)
                 attempt_key = (c.id, str(p.step), p.row["business_id"], L.norm_addr(p.row["email"]))
                 if attempt_key in locked_keys:
                     print(f"Attempt lock conflict for {attempt_key}; halting.")
                     return 3
 
-                # Check both cohort freeze cap and launch_auth batch/daily caps
-                tz = ZoneInfo(fz["tz"])
-                today = now.astimezone(tz).date()
-                all_today = sum(
-                    1 for r in current_sends
-                    if r["cohort"] == c.id
-                    and datetime.strptime(r["ts_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone(tz).date() == today
+                # Cumulative batch & daily caps across invocations
+                batch_used = DG.cumulative_batch_count(
+                    current_attempts,
+                    current_sends,
+                    current_reservations,
+                    cohort_id=c.id,
+                    launch_id=auth_rec["launch_id"],
+                    batch_id=str(auth_rec["batch_id"]),
+                    issued_at_utc=auth_rec["issued_at_utc"],
                 )
-                if sent >= int(auth_rec["max_batch_cap"]) or all_today >= min(int(fz["total_per_day"]), int(auth_rec["daily_cap"])):
-                    print("Batch or daily cap reached at dispatch boundary; halting.")
+                if batch_used >= int(auth_rec["max_batch_cap"]):
+                    print("Batch cap reached at dispatch boundary; halting.")
+                    break
+                all_today, t1_today = DG.cumulative_daily_counts_ist(current_attempts, current_sends, now=now, cohort_id=c.id)
+                if all_today >= min(int(cur_fz["total_per_day"]), int(auth_rec["daily_cap"])):
+                    print("Daily cap reached at dispatch boundary; halting.")
                     break
                 if p.step == 1 and c.id.startswith("E1"):
-                    if _t1_attempt_count_today(current_attempts, current_sends, now, tz) >= min(5, int(fz.get("t1_per_day", 5)), int(auth_rec["daily_cap"])):
+                    if t1_today >= min(5, int(cur_fz.get("t1_per_day", 5)), int(auth_rec["daily_cap"])):
                         print("Daily first-touch attempt cap reached at dispatch boundary; halting.")
                         return 3
 
+                # Pre-allocate stable Message-ID & durable reservation BEFORE initiated/SMTP
+                sender_domain = cur_fz["sender"].split("@")[-1] if "@" in cur_fz["sender"] else "orviontech.xyz"
+                prealloc_msgid = make_msgid(domain=sender_domain)
                 attempt_id = f"att_{uuid.uuid4().hex}"
+                body_hash = L.body_sha256(p.body)
                 attempt = {
                     "attempt_id": attempt_id,
                     "ts_utc": "",
@@ -639,12 +592,31 @@ def main(
                     "recipient": L.norm_addr(p.row["email"]),
                     "step": str(p.step),
                     "status": "initiated",
-                    "message_id": "",
+                    "message_id": prealloc_msgid,
                     "error_class": "",
                     "error_detail": "",
                 }
+                reservation = {
+                    "attempt_id": attempt_id,
+                    "cohort_id": c.id,
+                    "launch_id": auth_rec["launch_id"],
+                    "batch_id": str(auth_rec["batch_id"]),
+                    "business_id": p.row["business_id"],
+                    "step": p.step,
+                    "recipient": L.norm_addr(p.row["email"]),
+                    "sender": cur_fz["sender"],
+                    "subject": p.subject,
+                    "message_id": prealloc_msgid,
+                    "in_reply_to": p.in_reply_to,
+                    "references": p.references,
+                    "list_sha256": cur_fz["list_sha256"],
+                    "template_sha256": p.template_sha256,
+                    "body_sha256": body_hash,
+                    "created_at_utc": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
                 try:
-                    _append_attempt(truth, attempt, "initiated", now)
+                    L.append_reservation(truth, reservation)
+                    _append_attempt(truth, attempt, "initiated", now, message_id=prealloc_msgid)
                 except Exception as e:
                     print(f"ATTEMPT TELEMETRY WRITE FAILED before dispatch: {type(e).__name__}: {e}\nNo network dispatch performed.")
                     return 3
@@ -655,16 +627,14 @@ def main(
                     step=p.step,
                     batch_id=str(auth_rec["batch_id"]),
                     attempt_id=attempt_id,
-                    list_sha256=fz["list_sha256"],
+                    list_sha256=cur_fz["list_sha256"],
                     template_sha256=p.template_sha256,
                     expires_at_utc=L.parse_utc_ts(auth_rec["expires_at_utc"]),
-                    stop_inactive=True,
-                    dnc_and_prior_ok=True,
-                    reconcile_fresh_and_clear=True,
-                    attempt_lock_acquired=True,
-                    caps_ok=True,
-                    in_window_ok=True,
-                    preflight_verified=True,
+                    truth_dir=truth,
+                    message_id=prealloc_msgid,
+                    sender=cur_fz["sender"],
+                    business_id=p.row["business_id"],
+                    now_fn=now_fn,
                 )
 
                 try:
@@ -677,6 +647,25 @@ def main(
                         references=p.references or None,
                         now_utc=now,
                     )
+                except SendGateRefused as e:
+                    # Refused BEFORE DATA transmission; mark definitive non-transmission failed
+                    try:
+                        _append_attempt(
+                            truth, attempt, "failed", now_fn(), message_id=prealloc_msgid, error=e, deliverer=deliverer
+                        )
+                    except Exception as ledger_error:
+                        print(f"ATTEMPT OUTCOME WRITE FAILED after gate refusal: {ledger_error}")
+                    print(f"REFUSED at transmission boundary for {p.row['business_id']}: {e}")
+                    return 2
+                except (smtplib.SMTPAuthenticationError, smtplib.SMTPConnectError, smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused) as e:
+                    try:
+                        _append_attempt(
+                            truth, attempt, "failed", now_fn(), message_id=prealloc_msgid, error=e, deliverer=deliverer
+                        )
+                    except Exception as ledger_error:
+                        print(f"ATTEMPT OUTCOME WRITE FAILED after pre-DATA SMTP rejection: {ledger_error}")
+                    print(f"SEND FAILED for {p.row['business_id']}: {type(e).__name__}: {e}\nNo retry, no further sends.")
+                    return 3
                 except Exception as e:
                     ambiguous = any(cls.__name__ == "AmbiguousDeliveryError" for cls in type(e).__mro__)
                     try:
@@ -685,6 +674,7 @@ def main(
                             attempt,
                             "ambiguous" if ambiguous else "failed",
                             now_fn(),
+                            message_id=prealloc_msgid,
                             error=e,
                             deliverer=deliverer,
                         )
@@ -711,9 +701,9 @@ def main(
                             "message_id": msgid,
                             "in_reply_to": p.in_reply_to,
                             "subject": p.subject,
-                            "sender": fz["sender"],
+                            "sender": cur_fz["sender"],
                             "template_sha256": p.template_sha256,
-                            "body_sha256": L.body_sha256(p.body),
+                            "body_sha256": body_hash,
                         },
                     )
                 except Exception as e:
@@ -723,7 +713,6 @@ def main(
                 sent += 1
                 print(f"sent T{p.step} to {p.row['email']} ({p.row['business_id']}) {msgid}")
                 if i + 1 < len(plan):
-                    lo, hi = fz["send_delay_seconds"]
                     delay = rand.uniform(lo, hi)
                     if delay > 0:
                         sleep_fn(delay)
@@ -734,13 +723,15 @@ def main(
 
         print(f"done: {sent} message(s) sent.")
         return 0
-    finally:
-        if lock_file is not None:
-            try:
-                fcntl.flock(lock_file, fcntl.LOCK_UN)
-            except Exception:
-                pass
-            lock_file.close()
+
+    if args.live:
+        try:
+            with L.truth_lock(truth, blocking=False):
+                return _run_unlocked()
+        except L.TruthLockBusyError:
+            print("REFUSED: another live e1_send run holds the lock; nothing sent.")
+            return 2
+    return _run_unlocked()
 
 
 if __name__ == "__main__":

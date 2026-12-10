@@ -229,11 +229,15 @@ def truth_lock_path(truth) -> Path:
     return t / ".leadforge_truth.lock"
 
 
+_ACTIVE_TRUTH_LOCKS: dict[Path, int] = {}
+
+
 @contextmanager
 def truth_lock(truth, *, blocking: bool = True, timeout_seconds: float = 10.0):
     """Canonical cross-process lock coordinating dispatch, reconciliation, and decisions."""
     lock_p = truth_lock_path(truth)
     lock_p.parent.mkdir(parents=True, exist_ok=True)
+    resolved = Path(truth).resolve()
     f = open(lock_p, "a+", encoding="utf-8")
     deadline = _time.monotonic() + max(0.0, float(timeout_seconds))
     acquired = False
@@ -249,14 +253,39 @@ def truth_lock(truth, *, blocking: bool = True, timeout_seconds: float = 10.0):
                 if _time.monotonic() >= deadline:
                     raise TimeoutError(f"timed out after {timeout_seconds}s waiting for truth lock {lock_p}")
                 _time.sleep(0.02)
+        _ACTIVE_TRUTH_LOCKS[resolved] = _ACTIVE_TRUTH_LOCKS.get(resolved, 0) + 1
         yield lock_p
     finally:
         if acquired:
+            cur = _ACTIVE_TRUTH_LOCKS.get(resolved, 0)
+            if cur <= 1:
+                _ACTIVE_TRUTH_LOCKS.pop(resolved, None)
+            else:
+                _ACTIVE_TRUTH_LOCKS[resolved] = cur - 1
             try:
                 fcntl.flock(f, fcntl.LOCK_UN)
             except Exception:
                 pass
         f.close()
+
+
+def has_active_truth_lock(truth) -> bool:
+    """True iff the current process currently holds truth_lock for `truth`."""
+    return _ACTIVE_TRUTH_LOCKS.get(Path(truth).resolve(), 0) > 0
+
+
+def append_reservation(truth, record: dict[str, Any]) -> None:
+    """Append one durable fsynced reservation record to reservations.jsonl."""
+    p = Path(truth) / RESERVATIONS_FILE
+    line = json.dumps(record, sort_keys=True) + "\n"
+    with open(p, "a", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def render_csv_bytes(cols: list[str], rows: list[dict[str, Any]]) -> bytes:
@@ -357,15 +386,22 @@ def valid_email(addr: str) -> bool:
 
 
 def load_dnc(truth=None) -> list[dict[str, str]]:
-    """All DNC rows, lower-cased. An unknown `kind` is an error: fail closed."""
+    """All DNC rows, lower-cased. Unknown `kind`, blank reason, or freemail domain rows fail closed."""
     path = (Path(truth) if truth else truth_dir()) / "dnc.csv"
     rows = read_rows(path)
-    for r in rows:
-        if r["kind"] not in ("email", "domain"):
-            raise ValueError(f"dnc.csv: unknown kind {r['kind']!r}")
-        r["value"] = r["value"].strip().lower()
-        if r["value"].startswith("%20"):
-            r["value"] = r["value"][3:].strip()
+    for idx, r in enumerate(rows, start=2):
+        if r.get("kind") not in ("email", "domain"):
+            raise ValueError(f"dnc.csv:{idx}: unknown kind {r.get('kind')!r}")
+        val = (r.get("value") or "").strip().lower()
+        if val.startswith("%20"):
+            val = val[3:].strip()
+        if not val:
+            raise ValueError(f"dnc.csv:{idx}: empty value")
+        r["value"] = val
+        if r["kind"] == "domain" and is_freemail(val):
+            raise ValueError(f"dnc.csv:{idx}: freemail domain {val!r} cannot be a domain-wide DNC entry")
+        if not dnc_reasons(r):
+            raise ValueError(f"dnc.csv:{idx}: empty reason")
     return rows
 
 
@@ -373,21 +409,28 @@ SEED_EXC_FILE = "seed_exceptions.csv"
 SEED_EXC_COLS = ["value", "authorised_by", "decision_ref", "added_utc"]
 
 
-def effective_dnc(dnc_rows: list, cohort: str, truth=None) -> list:
-    """DNC rows as applied to `cohort` (E0 seed exceptions only lift bare PRIOR_SENT)."""
-    if not re.match(r"^E0", cohort or ""):
-        return dnc_rows
+def load_seed_exceptions(truth=None) -> set[str]:
+    """Return normalized explicitly authorized E0 seed exception addresses."""
     path = (Path(truth) if truth else truth_dir()) / SEED_EXC_FILE
     if not path.exists():
-        return dnc_rows
+        return set()
     rows = read_rows(path)
     for r in rows:
         if list(r.keys()) != SEED_EXC_COLS or not all((r.get(c) or "").strip() for c in SEED_EXC_COLS):
             raise ValueError(f"{SEED_EXC_FILE}: every row needs {SEED_EXC_COLS}")
-    allowed = {norm_addr(r["value"]) for r in rows}
+    return {norm_addr(r["value"]) for r in rows}
+
+
+def effective_dnc(dnc_rows: list, cohort: str, truth=None) -> list:
+    """DNC rows as applied to `cohort` (E0 seed exceptions only lift bare PRIOR_SENT)."""
+    if not re.match(r"^E0", cohort or ""):
+        return dnc_rows
+    allowed = load_seed_exceptions(truth)
+    if not allowed:
+        return dnc_rows
     return [
         r for r in dnc_rows
-        if not (r["kind"] == "email" and r["reason"].strip().upper() == "PRIOR_SENT" and r["value"] in allowed)
+        if not (r["kind"] == "email" and dnc_reasons(r) == {"PRIOR_SENT"} and r["value"] in allowed)
     ]
 
 
@@ -396,8 +439,14 @@ def dnc_reasons(row: dict[str, str]) -> set[str]:
 
 
 def is_permanent_dnc_row(row: dict[str, str]) -> bool:
-    """True iff the DNC row carries a permanent suppression reason (not bare PRIOR_SENT)."""
-    return bool(dnc_reasons(row) & PERMANENT_DNC_REASONS)
+    """True iff the DNC row carries any permanent or unknown suppression reason (fails closed).
+
+    Only bare `PRIOR_SENT` is non-permanent prior-contact tracking.
+    """
+    reasons = dnc_reasons(row)
+    if not reasons:
+        return True
+    return reasons != {"PRIOR_SENT"}
 
 
 def dnc_has_reason(dnc_rows, kind: str, value: str, reason: str) -> bool:
@@ -464,12 +513,12 @@ def _parse_hhmm(key, s) -> time:
         raise FreezeError(f"freeze: {key} must be HH:MM, got {s!r}")
 
 
-def parse_freeze(md_path) -> dict:
-    """Parse the fenced ```freeze block of a cohort file. Every key is required."""
-    text = Path(md_path).read_text(encoding="utf-8")
+def parse_freeze_bytes(raw_bytes: bytes, label: str = "<freeze>") -> dict:
+    """Parse the fenced ```freeze block from immutable bytes. Every key is required."""
+    text = raw_bytes.decode("utf-8")
     m = re.search(r"^```freeze[ \t]*\n(.*?)^```[ \t]*$", text, re.S | re.M)
     if not m:
-        raise FreezeError(f"{md_path}: no ```freeze block")
+        raise FreezeError(f"{label}: no ```freeze block")
     raw = {}
     for line in m.group(1).splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
@@ -495,6 +544,8 @@ def parse_freeze(md_path) -> dict:
         ZoneInfo(raw["tz"])
     except Exception as e:
         raise FreezeError(f"freeze: bad value ({e})")
+    if raw["tz"] != "Asia/Kolkata":
+        raise FreezeError(f"freeze: tz must be 'Asia/Kolkata' (IST), got {raw['tz']!r}")
     if fz["send_delay_seconds"][0] > fz["send_delay_seconds"][1] or fz["send_delay_seconds"][0] < 0:
         raise FreezeError("freeze: send_delay_seconds must be lo-hi with 0 <= lo <= hi")
     days = set()
@@ -516,10 +567,36 @@ def parse_freeze(md_path) -> dict:
     return fz
 
 
+def parse_freeze(md_path) -> dict:
+    """Parse the fenced ```freeze block of a cohort file. Every key is required."""
+    p = Path(md_path)
+    return parse_freeze_bytes(p.read_bytes(), str(p))
+
+
 # --- clock and calendar ---------------------------------------------------------------------
 
 def ist_now() -> datetime:
     return datetime.now(ZoneInfo("Asia/Kolkata"))
+
+
+def parse_ist_window(window_str: str) -> tuple[time, time]:
+    """Parse strict `HH:MM-HH:MM` IST window string."""
+    s = (window_str or "").strip()
+    m = re.match(r"^(\d{2}:\d{2})-(\d{2}:\d{2})$", s)
+    if not m:
+        raise ValueError(f"allowed_window_ist must be HH:MM-HH:MM, got {window_str!r}")
+    start_t = _parse_hhmm("allowed_window_ist.start", m.group(1))
+    end_t = _parse_hhmm("allowed_window_ist.end", m.group(2))
+    if start_t >= end_t:
+        raise ValueError(f"allowed_window_ist start must precede end, got {window_str!r}")
+    return start_t, end_t
+
+
+def in_ist_window(now: datetime, window_str: str) -> bool:
+    """True iff `now` in Asia/Kolkata falls inside `[start, end)` of `window_str`."""
+    start_t, end_t = parse_ist_window(window_str)
+    local_ist = now.astimezone(ZoneInfo("Asia/Kolkata"))
+    return start_t <= local_ist.time() < end_t
 
 
 def in_window(now: datetime, fz: dict) -> bool:
@@ -572,18 +649,40 @@ def load_launch_authorizations(truth=None) -> list[dict[str, Any]]:
         for idx, line in enumerate(dec.read_text(encoding="utf-8").splitlines(), start=1):
             if line.startswith("LAUNCH_AUTH:"):
                 raw = line[len("LAUNCH_AUTH:") :].strip()
-                obj = json.loads(raw)
+                try:
+                    obj = json.loads(raw)
+                except Exception as e:
+                    raise ValueError(f"Malformed LAUNCH_AUTH JSON at decisions.md:{idx}: {e}") from e
+                if not isinstance(obj, dict):
+                    raise ValueError(f"LAUNCH_AUTH at decisions.md:{idx} must be a JSON object")
                 obj["_source"] = f"decisions.md:{idx}"
+                obj["_line_no"] = idx
                 auths.append(obj)
     jsonl = tdir / "authorizations.jsonl"
     if jsonl.exists():
         for idx, line in enumerate(jsonl.read_text(encoding="utf-8").splitlines(), start=1):
             if not line.strip():
                 continue
-            obj = json.loads(line)
+            try:
+                obj = json.loads(line)
+            except Exception as e:
+                raise ValueError(f"Malformed JSON at authorizations.jsonl:{idx}: {e}") from e
+            if not isinstance(obj, dict):
+                raise ValueError(f"authorizations.jsonl:{idx} must be a JSON object")
             obj["_source"] = f"authorizations.jsonl:{idx}"
             auths.append(obj)
     return auths
+
+
+def _last_stop_line_no(truth: Path) -> int:
+    dec = truth / "decisions.md"
+    if not dec.exists():
+        return 0
+    last = 0
+    for idx, line in enumerate(dec.read_text(encoding="utf-8").splitlines(), start=1):
+        if line.startswith("STOP:"):
+            last = idx
+    return last
 
 
 def validate_launch_authorization(
@@ -594,8 +693,9 @@ def validate_launch_authorization(
     template_hashes: dict[int, str],
     truth=None,
     now: datetime | None = None,
+    sender: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate post-recovery structured launch authorization bound to content/hashes/caps/expiry.
+    """Validate post-recovery structured launch authorization bound to content/hashes/caps/expiry/reconcile/window.
 
     Returns (matched_auth_dict, None) on pass, or (None, refusal_reason) on failure.
     Historical `LAUNCH:` lines prior to `INVALIDATE_LAUNCH` are strictly rejected.
@@ -606,53 +706,110 @@ def validate_launch_authorization(
         return None, "STOP is active in decisions.md"
 
     inv_ts = latest_invalidate_launch_ts(tdir)
-    auths = load_launch_authorizations(tdir)
+    try:
+        auths = load_launch_authorizations(tdir)
+    except Exception as e:
+        return None, f"malformed launch authorization ledger: {e}"
+
+    # Reject duplicate conflicting launch_id records
+    by_lid: dict[str, str] = {}
+    for a in auths:
+        lid = str(a.get("launch_id") or "").strip()
+        if not lid:
+            continue
+        canonical = json.dumps({k: v for k, v in a.items() if not k.startswith("_")}, sort_keys=True)
+        if lid in by_lid and by_lid[lid] != canonical:
+            return None, f"conflicting duplicate LAUNCH_AUTH records for launch_id={lid}"
+        by_lid[lid] = canonical
+
+    reconcile_ts: datetime | None = None
+    rec_path = tdir / "reconcile_state.json"
+    if rec_path.exists():
+        try:
+            rec_obj = json.loads(rec_path.read_text(encoding="utf-8"))
+            if rec_obj.get("ts_utc"):
+                reconcile_ts = parse_utc_ts(rec_obj["ts_utc"])
+        except Exception:
+            reconcile_ts = None
+
+    reservations = load_reservations(tdir)
+    last_stop_line = _last_stop_line_no(tdir)
+
     required_keys = (
         "launch_id", "cohort_id", "steps", "batch_id",
         "list_sha256", "template_hashes", "max_batch_cap",
         "daily_cap", "allowed_window_ist", "issued_at_utc", "expires_at_utc",
     )
 
-    best_match: dict[str, Any] | None = None
-    last_reason = (
-        f"no valid post-recovery LAUNCH_AUTH for cohort={cohort} step=T{step}"
-        + (" (historical LAUNCH lines invalidated)" if inv_ts else "")
-    )
-    for auth in reversed(auths):
-        if auth.get("cohort_id") != cohort:
-            continue
-        missing = [k for k in required_keys if k not in auth]
-        if missing:
-            last_reason = f"LAUNCH_AUTH {auth.get('launch_id', '?')} missing fields {missing}"
-            continue
+    cohort_auths = [a for a in auths if a.get("cohort_id") == cohort]
+    if not cohort_auths:
+        return None, (
+            f"no valid post-recovery LAUNCH_AUTH for cohort={cohort} step=T{step}"
+            + (" (historical LAUNCH lines invalidated)" if inv_ts else "")
+        )
+
+    # Strict: inspect latest matching authorization for the cohort; do not silently fall back to an older superseded one
+    auth = cohort_auths[-1]
+    missing = [k for k in required_keys if k not in auth]
+    if missing:
+        return None, f"LAUNCH_AUTH {auth.get('launch_id', '?')} missing fields {missing}"
+    if not str(auth["launch_id"]).strip() or not str(auth["batch_id"]).strip():
+        return None, "LAUNCH_AUTH launch_id and batch_id must be non-blank"
+    if auth.get("_line_no") is not None and last_stop_line > int(auth["_line_no"]):
+        return None, f"LAUNCH_AUTH {auth['launch_id']} was superseded by a subsequent STOP in decisions.md"
+
+    try:
         steps_allowed = [int(s) for s in auth["steps"]]
-        if step not in steps_allowed:
-            continue
+    except Exception:
+        return None, f"LAUNCH_AUTH {auth['launch_id']} has invalid steps"
+    if step not in steps_allowed:
+        return None, f"LAUNCH_AUTH {auth['launch_id']} does not authorize step T{step}"
+
+    try:
         issued_at = parse_utc_ts(auth["issued_at_utc"])
         expires_at = parse_utc_ts(auth["expires_at_utc"])
-        if inv_ts is not None and issued_at <= inv_ts:
-            last_reason = f"LAUNCH_AUTH {auth['launch_id']} issued at {auth['issued_at_utc']} is prior to INVALIDATE_LAUNCH"
-            continue
-        if now_utc >= expires_at:
-            last_reason = f"LAUNCH_AUTH {auth['launch_id']} expired at {auth['expires_at_utc']}"
-            continue
-        if (auth["list_sha256"] or "").lower() != list_sha256.lower():
-            last_reason = f"LAUNCH_AUTH {auth['launch_id']} list_sha256 mismatch"
-            continue
-        auth_th = {str(k): str(v).lower() for k, v in (auth["template_hashes"] or {}).items()}
-        expected_th = str(template_hashes.get(step, "")).lower()
-        if auth_th.get(str(step)) != expected_th:
-            last_reason = f"LAUNCH_AUTH {auth['launch_id']} template hash mismatch for T{step}"
-            continue
-        if int(auth["max_batch_cap"]) <= 0 or int(auth["daily_cap"]) <= 0:
-            last_reason = f"LAUNCH_AUTH {auth['launch_id']} has non-positive caps"
-            continue
-        best_match = auth
-        break
+    except Exception as e:
+        return None, f"LAUNCH_AUTH {auth['launch_id']} has invalid timestamp: {e}"
 
-    if best_match is not None:
-        return best_match, None
-    return None, last_reason
+    if inv_ts is not None and issued_at <= inv_ts:
+        return None, f"LAUNCH_AUTH {auth['launch_id']} issued at {auth['issued_at_utc']} is prior to INVALIDATE_LAUNCH"
+    if issued_at > now_utc:
+        return None, f"LAUNCH_AUTH {auth['launch_id']} issued_at_utc {auth['issued_at_utc']} is in the future"
+    if expires_at <= issued_at:
+        return None, f"LAUNCH_AUTH {auth['launch_id']} expires_at_utc must be after issued_at_utc"
+    if now_utc >= expires_at:
+        return None, f"LAUNCH_AUTH {auth['launch_id']} expired at {auth['expires_at_utc']}"
+
+    # Require issue time after verified reconciliation (unless this exact launch/batch already began legally after an earlier reconcile)
+    batch_started_under_launch = any(
+        r.get("launch_id") == auth["launch_id"] and r.get("cohort_id") == cohort
+        for r in reservations.values()
+    )
+    if reconcile_ts is not None and not batch_started_under_launch and issued_at < reconcile_ts:
+        return None, (
+            f"LAUNCH_AUTH {auth['launch_id']} issued at {auth['issued_at_utc']} "
+            f"precedes verified reconciliation {rec_obj.get('ts_utc')}"
+        )
+
+    try:
+        if not in_ist_window(now_utc, str(auth["allowed_window_ist"])):
+            return None, f"current IST time is outside LAUNCH_AUTH allowed_window_ist {auth['allowed_window_ist']!r}"
+    except Exception as e:
+        return None, f"LAUNCH_AUTH {auth['launch_id']} invalid allowed_window_ist: {e}"
+
+    if sender is not None and auth.get("sender"):
+        if norm_addr(auth["sender"]) != norm_addr(sender):
+            return None, f"LAUNCH_AUTH {auth['launch_id']} sender {auth['sender']!r} != {sender!r}"
+
+    if (auth["list_sha256"] or "").lower() != list_sha256.lower():
+        return None, f"LAUNCH_AUTH {auth['launch_id']} list_sha256 mismatch"
+    auth_th = {str(k): str(v).lower() for k, v in (auth["template_hashes"] or {}).items()}
+    expected_th = str(template_hashes.get(step, "")).lower()
+    if auth_th.get(str(step)) != expected_th:
+        return None, f"LAUNCH_AUTH {auth['launch_id']} template hash mismatch for T{step}"
+    if int(auth["max_batch_cap"]) <= 0 or int(auth["daily_cap"]) <= 0:
+        return None, f"LAUNCH_AUTH {auth['launch_id']} has non-positive caps"
+    return auth, None
 
 
 def launch_authorised(

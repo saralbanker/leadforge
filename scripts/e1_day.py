@@ -51,6 +51,17 @@ def check_plan(cohort: str, expect, truth: Path, now: datetime):
         return 0, ["outside the frozen send window"]
     try:
         attempts = L.read_attempts(truth / "attempts.csv")
+        seed_exc = L.load_seed_exceptions(truth) if cohort.startswith("E0") else set()
+        reservations = L.load_reservations(truth)
+        auth_rec, _ = L.validate_launch_authorization(
+            cohort,
+            1,
+            list_sha256=c.fz["list_sha256"],
+            template_hashes=c.template_hashes,
+            truth=truth,
+            now=now,
+            sender=c.fz["sender"],
+        )
         plan, skips = S.plan_sends(
             c,
             L.read_rows(truth / "sends.csv"),
@@ -58,6 +69,9 @@ def check_plan(cohort: str, expect, truth: Path, now: datetime):
             L.effective_dnc(L.load_dnc(truth), cohort, truth),
             now,
             attempts=attempts,
+            seed_exceptions=seed_exc,
+            auth_rec=auth_rec,
+            reservations=reservations,
         )
     except S.Refused as e:
         return 0, [str(e)]
