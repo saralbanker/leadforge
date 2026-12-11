@@ -1019,6 +1019,8 @@ def main(argv=None, source=None, truth=None, now=None, identity=None) -> int:
     truth = Path(truth) if truth else L.truth_dir()
     now = now or datetime.now(timezone.utc)
 
+    if args.dry_run and args.triage_attempt:
+        ap.error("--dry-run cannot be combined with --triage-attempt")
     if args.triage_attempt:
         if not args.outcome:
             ap.error("--triage-attempt requires --outcome")

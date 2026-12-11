@@ -310,11 +310,8 @@ def _validate_and_load_truth(truth_dir: Path) -> dict[str, object]:
             seen_biz.add(bid)
         md_path = cohorts_dir / f"{cohort_id}.md"
         if md_path.exists():
-            try:
-                fz = L.parse_freeze(md_path)
-            except L.FreezeError:
-                fz = None
-            if fz is not None and fz["list_sha256"] != list_sha:
+            fz = L.parse_freeze(md_path)
+            if fz["list_sha256"] != list_sha:
                 raise ValueError(
                     f"{list_csv.name}: sha256 {list_sha[:12]} != freeze list_sha256 {fz['list_sha256'][:12]}"
                 )
