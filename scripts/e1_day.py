@@ -96,34 +96,9 @@ def main(argv=None) -> int:
     ap.add_argument("--cohort", required=True)
     ap.add_argument("--expect", type=int, help="first send day: require exactly N first touches and no skips")
     ap.add_argument("--reconcile-only", action="store_true")
-    args = ap.parse_args(argv)
-    truth = L.truth_dir()
-    log(f"=== e1_day {args.cohort}{' reconcile-only' if args.reconcile_only else ''}")
-
-    rc = reconcile()
-    if args.reconcile_only:
-        return rc
-    if rc != 0:
-        log("REFUSED: reconcile did not exit 0; nothing sent.")
-        return 2
-
-    n, problems = check_plan(args.cohort, args.expect, truth, datetime.now(timezone.utc))
-    if problems:
-        log("REFUSED; nothing sent:")
-        for p in problems:
-            log("  " + p)
-        return 2
-    if n == 0:
-        log("nothing due; nothing sent.")
-        return 0
-
-    log(f"all checks passed; live send of {n} message(s)")
-    rc = run([str(SCRIPTS / "e1_send.py"), "--cohort", args.cohort, "--live"], stdin=f"SEND {n}\n")
-    after = reconcile()
-    if after != 0:
-        log("WARNING: post-send reconcile did not exit 0; the next send will refuse until it is resolved.")
-    log(f"=== done (e1_send exit {rc})")
-    return rc
+    ap.parse_args(argv)
+    log("Legacy E1 scheduling is quarantined")
+    return 2
 
 
 if __name__ == "__main__":

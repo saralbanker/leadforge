@@ -1016,11 +1016,16 @@ def main(argv=None, source=None, truth=None, now=None, identity=None) -> int:
     ap.add_argument("--note", default="", help="triage note")
     args = ap.parse_args(argv)
 
-    truth = Path(truth) if truth else L.truth_dir()
+    if args.dry_run and (args.triage_attempt or args.outcome or args.note):
+        ap.error("--dry-run cannot be combined with triage")
+    if args.no_trash and args.include_trash:
+        ap.error("--no-trash cannot be combined with --include-trash")
+    if source is None or truth is None:
+        print("Legacy reconciliation is quarantined; use SQLite inspect, review and apply", file=sys.stderr)
+        return 2
+    truth = Path(truth)
     now = now or datetime.now(timezone.utc)
 
-    if args.dry_run and args.triage_attempt:
-        ap.error("--dry-run cannot be combined with --triage-attempt")
     if args.triage_attempt:
         if not args.outcome:
             ap.error("--triage-attempt requires --outcome")
@@ -1054,7 +1059,7 @@ def main(argv=None, source=None, truth=None, now=None, identity=None) -> int:
 
     # Step 1: Read-only IMAP scan WITHOUT holding truth_lock across network I/O
     try:
-        src = source or L.ImapSource()
+        src = source
     except Exception as e:
         err_msg = f"IMAP connection/login failed: {type(e).__name__}: {e}"
         if not args.dry_run:

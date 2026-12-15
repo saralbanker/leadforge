@@ -397,7 +397,10 @@ def main(
         print(f"refused: bad cohort id {args.cohort!r}", file=sys.stderr)
         return 2
 
-    truth = Path(truth) if truth else L.truth_dir()
+    if truth is None:
+        print("Legacy E1 dispatch is quarantined; use the SQLite sandbox adapter", file=sys.stderr)
+        return 2
+    truth = Path(truth)
     now_fn = now_fn or (lambda: datetime.now(timezone.utc))
     sleep_fn = sleep_fn or _time.sleep
     input_fn = input_fn or input

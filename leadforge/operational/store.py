@@ -17,6 +17,7 @@ from .validation import HEX, MESSAGE_ID, PERMANENT, email, suppression_key
 
 IST = ZoneInfo("Asia/Kolkata")
 REQUIRED_FOLDERS = frozenset({"sent", "inbox", "spam", "all_mail"})
+MAX_INSPECTION_AGE = 300
 
 
 class Denied(ValueError):
@@ -150,9 +151,49 @@ class OperationalStore:
             db.executemany("INSERT INTO campaign_members VALUES (?,?,?)",
                            ((campaign.id, *row) for row in member_rows))
 
-    def begin_reconciliation(self):
-        scan = uuid4().hex
-        with self._write("RECONCILIATION_STARTED", {"scan": scan}) as (db, _, now, rev):
+    def approve_reconciliation(self, *, expected_revision, approved_sha256, inspected_at, decision):
+        """Record the scratch operator's approval as a separate auditable write."""
+        require(type(expected_revision) is int and isinstance(approved_sha256, str)
+                and HEX.fullmatch(approved_sha256) and type(inspected_at) is int
+                and isinstance(decision, str) and 0 < len(decision.strip()) <= 1024,
+                "Explicit reconciliation approval required")
+        details = dict(base_revision=expected_revision, approved_sha256=approved_sha256,
+                       inspected_at=inspected_at, decision=decision, operator_uid=os.getuid())
+        with self._write("RECONCILIATION_APPROVED", details) as (_, ctl, now, revision):
+            require(ctl["mode"] == "sandbox" and ctl["revision"] == expected_revision,
+                    "Stale reconciliation review or candidate is held inactive")
+            require(0 <= now - inspected_at <= MAX_INSPECTION_AGE, "Inspection has expired")
+        return revision
+
+    @staticmethod
+    def _reconciliation_approval(db, base_revision, approved_sha256, approval):
+        require(type(base_revision) is int and type(approval) is int and approval == base_revision + 1,
+                "No matching reconciliation approval")
+        row = db.execute("SELECT details FROM operational_events WHERE revision=? AND kind='RECONCILIATION_APPROVED'",
+                         (approval,)).fetchone()
+        require(row, "No matching reconciliation approval")
+        grant = json.loads(row["details"])
+        require(grant["base_revision"] == base_revision and grant["approved_sha256"] == approved_sha256,
+                "No matching reconciliation approval")
+        return grant
+
+    def begin_reconciliation(self, *, expected_revision=None, approved_sha256=None, approval=None):
+        require(all(value is None for value in (expected_revision, approved_sha256, approval))
+                or all(value is not None for value in (expected_revision, approved_sha256, approval)),
+                "Reviewed apply requires base revision, digest and approval")
+        if approved_sha256 is not None:
+            require(type(expected_revision) is int and HEX.fullmatch(approved_sha256),
+                    "Invalid reviewed apply identity")
+        scan = uuid4().hex if approved_sha256 is None else f"phase2-{approved_sha256}"
+        details = {"scan": scan}
+        if approved_sha256 is not None:
+            details.update(base_revision=expected_revision, approved_sha256=approved_sha256, approval=approval)
+        with self._write("RECONCILIATION_STARTED", details) as (db, ctl, now, rev):
+            require(ctl["mode"] == "sandbox", "Candidate is held inactive")
+            if approved_sha256 is not None:
+                grant = self._reconciliation_approval(db, expected_revision, approved_sha256, approval)
+                require(ctl["revision"] == approval, "Stale reconciliation approval")
+                require(0 <= now - grant["inspected_at"] <= MAX_INSPECTION_AGE, "Inspection has expired")
             db.execute("UPDATE reconciliations SET status='superseded' WHERE status='scanning'")
             db.execute(
                 "INSERT INTO reconciliations(id, start_revision, started_at, status) VALUES (?,?,?,'scanning')",
@@ -177,12 +218,24 @@ class OperationalStore:
             "resolutions": list(resolutions), "suppressions": list(suppressions),
             "sequence_blocks": list(sequence_blocks), "adoptions": list(adoptions),
         }
+        if scan.startswith("phase2-"):
+            reviewed = json.loads(snapshot)
+            require(reviewed["format"] == "leadforge-review-v1" and reviewed["coverage"] == coverage
+                    and reviewed["inspection"]["base_revision"] == revision - 2
+                    and canonical_json(reviewed["effects"]) == canonical_json({**effects, "observations": observations}),
+                    "Apply effects differ from the approved proposal")
+            evidence["account"] = reviewed["inspection"]["mailbox"]["account"]
         with self._write("RECONCILIATION_APPLIED", {"scan": scan, **effects}) as (db, ctl, now, rev):
             row = db.execute("SELECT * FROM reconciliations WHERE id=?", (scan,)).fetchone()
             require(row and row["status"] == "scanning" and row["start_revision"] == revision
                     and ctl["current_reconciliation"] == scan and ctl["revision"] == revision,
                     "Stale reconciliation snapshot")
             require(now >= row["started_at"], "Clock precedes reconciliation start")
+            if scan.startswith("phase2-"):
+                require(scan == f"phase2-{snapshot_sha256}", "Approved review digest differs from scan")
+                grant = self._reconciliation_approval(db, revision - 2, snapshot_sha256, revision - 1)
+                require(review == grant["decision"] and 0 <= now - grant["inspected_at"] <= MAX_INSPECTION_AGE,
+                        "Reconciliation approval does not match or inspection has expired")
             for key, data in observations:
                 require(key.strip(), "Observation identity required")
                 encoded = canonical_json(data)
@@ -208,9 +261,12 @@ class OperationalStore:
                        WHERE id=? AND resolution IS NULL""", (proof, rev, key),
                 )
                 require(changed.rowcount == 1, "Quarantine is absent or already resolved")
-            for attempt, state, proof in effects["resolutions"]:
-                require(state in {"accepted", "rejected", "quarantined"}, "Invalid reconciliation disposition")
-                self._outcome(db, attempt, state, proof, now, allowed={"reserved", "armed", "ambiguous", "quarantined"})
+            for attempt, state, proof, *sent_times in effects["resolutions"]:
+                require(state in {"accepted", "rejected", "quarantined"}
+                        and len(sent_times) <= 1 and (not sent_times or state == "accepted"),
+                        "Invalid reconciliation disposition")
+                self._outcome(db, attempt, state, proof, now, allowed={"reserved", "armed", "ambiguous", "quarantined"},
+                              accepted_at=sent_times[0] if sent_times else None)
                 if state in {"accepted", "rejected"}:
                     db.execute(
                         """UPDATE quarantine SET resolution=?, resolved_revision=?
@@ -253,10 +309,15 @@ class OperationalStore:
         db.execute("INSERT INTO acceptances VALUES (?,?,?)", (mid, accepted_at, proof))
 
     @staticmethod
-    def _reconciliation(db, ctl, now, age):
+    def _reconciliation(db, ctl, now, age, *, sender, require_reviewed=False):
         row = db.execute("SELECT * FROM reconciliations WHERE id=?", (ctl["current_reconciliation"],)).fetchone()
         require(row and row["status"] == "clean" and 0 <= now - row["completed_at"] <= age,
                 "Reconciliation missing, blocked or stale")
+        reviewed = row["id"].startswith("phase2-")
+        require(not require_reviewed or reviewed, "Dispatch requires an approved Phase 2 reconciliation")
+        if reviewed:
+            require(json.loads(row["evidence"])["account"] == sender,
+                    "Reconciliation mailbox differs from the authorized sender")
         return row
 
     def authorize(self, launch: Launch):
@@ -266,7 +327,7 @@ class OperationalStore:
             require(now > ctl["invalidated_through"], "Launch must postdate invalidation")
             policy = db.execute("SELECT * FROM campaigns WHERE id=?", (launch.campaign,)).fetchone()
             require(policy, "Unknown frozen campaign")
-            rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"])
+            rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"], sender=policy["sender"])
             db.execute(
                 "INSERT INTO launch_authorizations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (launch.id, launch.campaign, launch.step, launch.batch, launch.batch_cap,
@@ -300,7 +361,7 @@ class OperationalStore:
                 (business, recipient, recipient.rsplit("@", 1)[1], f"operational_events:{rev}"),
             )
 
-    def _gate(self, db, ctl, now, launch_id, message, *, own=None, armed=False):
+    def _gate(self, db, ctl, now, launch_id, message, *, own=None, armed=False, require_reviewed=False):
         require(ctl["mode"] == "sandbox" and not ctl["stopped"], "STOP or candidate hold is active")
         most_recent = db.execute("SELECT MAX(ts) FROM operational_events").fetchone()[0]
         require(most_recent is None or now >= most_recent, "Clock moved backwards")
@@ -315,7 +376,8 @@ class OperationalStore:
         ).fetchone()
         require(latest_launch["id"] == launch_id, "Launch superseded")
         policy = db.execute("SELECT * FROM campaigns WHERE id=?", (campaign,)).fetchone()
-        rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"])
+        rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"], sender=policy["sender"],
+                                   require_reviewed=require_reviewed)
         require(rec["id"] == launch["reconciliation"], "Reconciliation changed since launch approval")
         local = datetime.fromtimestamp(now, IST)
         minute = local.hour * 60 + local.minute
@@ -399,14 +461,14 @@ class OperationalStore:
         require(armed or last is None or now - last >= max(ctl["pacing_seconds"], ctl["last_pacing_seconds"], policy["pacing_seconds"]),
                 "Persistent pacing interval")
 
-    def reserve(self, launch_id, message: Message):
+    def reserve(self, launch_id, message: Message, *, require_reviewed=False):
         require(MESSAGE_ID.fullmatch(message.id) and HEX.fullmatch(message.payload_sha256)
                 and HEX.fullmatch(message.body_sha256) and message.subject.strip()
                 and "\r" not in message.subject and "\n" not in message.subject,
                 "Message identity, subject and payload digests required")
         attempt = uuid4().hex
         with self._write("ATTEMPT_RESERVED", {"attempt": attempt, "launch": launch_id}) as (db, ctl, now, _):
-            launch = self._gate(db, ctl, now, launch_id, message)
+            launch = self._gate(db, ctl, now, launch_id, message, require_reviewed=require_reviewed)
             campaign, step = launch["campaign"], launch["step"]
             db.execute(
                 "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
@@ -476,14 +538,17 @@ class OperationalStore:
                 handoff.in_progress = False
 
     @staticmethod
-    def _outcome(db, attempt, state, proof, now, *, allowed):
+    def _outcome(db, attempt, state, proof, now, *, allowed, accepted_at=None):
         require(proof.strip(), "Outcome evidence required")
         row = db.execute("SELECT * FROM attempts WHERE id=?", (attempt,)).fetchone()
         require(row and row["state"] in allowed, "Attempt is absent or terminal")
         if state == "accepted":
             require(row["message_id"] is not None and row["state"] != "reserved",
                     "Acceptance requires exact message identity and transmission evidence")
-            db.execute("INSERT INTO acceptances VALUES (?,?,?)", (row["message_id"], now, proof))
+            accepted_at = now if accepted_at is None else accepted_at
+            require(type(accepted_at) is int and row["started_at"] <= accepted_at <= now,
+                    "Acceptance time is outside the attempt interval")
+            db.execute("INSERT INTO acceptances VALUES (?,?,?)", (row["message_id"], accepted_at, proof))
         db.execute("UPDATE attempts SET state=?, updated_at=? WHERE id=?", (state, now, attempt))
 
     def cancel(self, attempt, *, evidence):
@@ -493,8 +558,10 @@ class OperationalStore:
     def record_result(self, handoff, state, *, evidence):
         with self._handoff_lock:
             require(handoff.pid == os.getpid() and self._handoffs.get(handoff.attempt) is handoff
-                    and handoff.used and not handoff.in_progress and state in {"accepted", "rejected", "ambiguous"}
+                    and not handoff.in_progress and state in {"accepted", "rejected", "ambiguous"}
                     and (handoff.handed_off or state == "rejected"), "Result has no matching handoff")
+            # A definitive pre-payload failure can retire an armed handle before fence entry.
+            handoff.used = True
             details = {"attempt": handoff.attempt, "state": state, "evidence": evidence}
             with self._write("TRANSMISSION_RESULT", details) as (db, _, now, _):
                 self._outcome(db, handoff.attempt, state, evidence, now, allowed={"armed"})

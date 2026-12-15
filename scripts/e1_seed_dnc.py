@@ -79,19 +79,17 @@ def main(argv=None, source=None, truth=None):
         if L.is_freemail(d["domain"]):
             print(f"refused: {d['domain']} is a freemail domain; block individual addresses with --unsub", file=sys.stderr)
             return 2
-    truth = Path(truth) if truth else L.truth_dir()
+    if source is None or truth is None:
+        print("Legacy DNC publication is quarantined; use the SQLite sandbox adapter", file=sys.stderr)
+        return 2
+    truth = Path(truth)
     dnc_path = truth / "dnc.csv"
     if not dnc_path.exists():
         print(f"{dnc_path} not found; initialise the truth repo first", file=sys.stderr)
         return 2
 
-    src = source or L.ImapSource()
-    try:
-        sent = src.fetch_messages("[Gmail]/Sent Mail", header_fields=("TO", "CC", "BCC"))
-        dsn = src.fetch_messages("[Gmail]/All Mail", ("FROM", "mailer-daemon"))
-    finally:
-        if source is None:
-            src.close()
+    sent = source.fetch_messages("[Gmail]/Sent Mail", header_fields=("TO", "CC", "BCC"))
+    dsn = source.fetch_messages("[Gmail]/All Mail", ("FROM", "mailer-daemon"))
 
     wanted = build_rows(sent, dsn, args.own, args.unsub, args.domains)
     existing = {(r["kind"], r["value"].strip().lower()) for r in L.read_rows(dnc_path)}
