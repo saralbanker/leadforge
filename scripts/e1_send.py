@@ -397,7 +397,7 @@ def main(
         print(f"refused: bad cohort id {args.cohort!r}", file=sys.stderr)
         return 2
 
-    if truth is None:
+    if truth is None or (args.live and deliverer_factory is None):
         print("Legacy E1 dispatch is quarantined; use the SQLite sandbox adapter", file=sys.stderr)
         return 2
     truth = Path(truth)

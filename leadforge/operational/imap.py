@@ -4,7 +4,7 @@ from base64 import b64encode
 from datetime import datetime, timedelta, timezone
 import re
 
-from .synthetic import FixtureWire, MAX_PAYLOAD, ProtocolError
+from .synthetic import FixtureWire, MAX_PAYLOAD, ProtocolError, digest
 
 FOLDERS = {
     "sent": "[Gmail]/Sent Mail",
@@ -62,7 +62,10 @@ class _IMAP(FixtureWire):
         for _ in range(32):
             line = self.line(MAX_LINE, deadline)
             if line.startswith(tag + b" "):
-                status = line.split(maxsplit=2)[1]
+                fields = line.split(maxsplit=2)
+                if len(fields) < 2:
+                    raise ProtocolError("Missing IMAP tagged status")
+                status = fields[1]
                 if status == b"OK":
                     return replies, line, fetched
                 if status in {b"NO", b"BAD"}:
@@ -126,8 +129,10 @@ def scan(store, *, fixture_socket, fixture_ca, account, deadline):
     folders = {role: dict(id=folder, complete=False, messages=[], unavailable="Folder not reached")
                for role, folder in FOLDERS.items()}
     unavailable = ["Deleted, purged or never-forwarded evidence may be unavailable"]
+    peer = None
     try:
         with _IMAP(store, fixture_socket, fixture_ca, deadline=deadline) as wire:
+            peer = digest(wire.socket.getpeercert(binary_form=True))
             if not wire.line(MAX_LINE, wire.command_deadline()).startswith(b"* OK "):
                 raise ProtocolError("Expected an IMAP server greeting")
             wire.command(f'LOGIN "{account}" "fixture"'.encode())
@@ -146,4 +151,5 @@ def scan(store, *, fixture_socket, fixture_ca, account, deadline):
         if all(capture["complete"] for capture in folders.values()):
             # Preserve captured evidence while recording a failed session.
             folders["trash"].update(complete=False, unavailable=str(error))
-    return dict(format="leadforge-imap-capture-v1", account=account, folders=folders, unavailable=unavailable)
+    return dict(format="leadforge-imap-capture-v1", account=account, folders=folders, unavailable=unavailable,
+                peer_certificate_sha256=peer)

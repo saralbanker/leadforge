@@ -5,7 +5,7 @@ import re
 import sqlite3
 import time
 
-from .store import Denied, Message, require
+from .store import Denied, Message, OperationalStore, require
 from .synthetic import FixtureWire, MAX_PAYLOAD, ProtocolError, address_header, digest, header, message_id, parse_mail
 
 GREETING = b'220 leadforge-synthetic ESMTP\r\n'
@@ -72,6 +72,8 @@ class _SMTP(FixtureWire):
 
 def dispatch(store, launch_id, approved: Message, payload: bytes, *, fixture_socket, fixture_ca):
     """Dispatch through a local fixture's SMTP conversation with an exact one-use reservation."""
+    require(type(store) is OperationalStore, 'Authoritative SQLite store required')
+    require(store.status()['mode'] == 'sandbox', 'Candidate is held inactive')
     frame = _validated_wire_payload(approved, payload)
     deadline = time.monotonic() + SMTP_TIMEOUT
     wire = _SMTP(store, fixture_socket, fixture_ca, hostname='smtp.leadforge.test', deadline=deadline)

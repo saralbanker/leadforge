@@ -223,7 +223,7 @@ def test_concurrent_adapters_open_only_one_connection(authorized, provider):
     (b"AUTH", "reserved", False), (b"DATA", "armed", False), (b"payload", "armed", True),
 ])
 def test_kill_actual_dispatch_subprocess(authorized, provider, tmp_path, stage, state, transmitted):
-    store, _ = authorized
+    store, clock = authorized
     approved, raw = serialized()
     identity, payload = tmp_path / "message.json", tmp_path / "message.eml"
     identity.write_bytes(encode(asdict(approved)))
@@ -251,6 +251,8 @@ def test_kill_actual_dispatch_subprocess(authorized, provider, tmp_path, stage, 
     assert rows(store.path, "SELECT state FROM attempts") == [(state,)]
     assert rows(store.path, "SELECT * FROM acceptances") == []
     assert bool(rows(store.path, "SELECT consumed_at FROM reservations WHERE consumed_at IS NOT NULL")) == (state == "armed")
+    # The subprocess uses the system clock while the parent fixture holds its initial time.
+    clock[0] = max(clock[0], rows(store.path, "SELECT MAX(ts) FROM operational_events")[0][0])
     with pytest.raises(Denied, match="unresolved transmission"):
         send(store, provider)
 
@@ -491,7 +493,7 @@ def test_stale_approval_and_stop_revocation(authorized, provider):
 
 
 def test_crashed_apply_remains_blocking_and_new_apply_supersedes(authorized, provider, tmp_path):
-    store, _ = authorized
+    store, clock = authorized
     inspection, _ = capture(store, provider)
     proposal = reconcile.review(store, inspection)
     path, marker = tmp_path / "review.json", tmp_path / "applying"
@@ -523,6 +525,8 @@ reconcile.apply(store, Path(raw).read_bytes(), approved_sha256=digest, expected_
         finally:
             child.kill()
         assert child.wait(3) == -9
+    # Continue the fixture clock from the scan marker committed by the subprocess.
+    clock[0] = max(clock[0], rows(store.path, "SELECT MAX(ts) FROM operational_events")[0][0])
     with pytest.raises(Denied, match="Reconciliation missing, blocked or stale"):
         send(store, provider)
     with pytest.raises(Denied, match="Interrupted"):
@@ -671,3 +675,124 @@ def test_apply_effects_rollback_under_real_sqlite_error(authorized, provider):
         assert rows(store.path, f"SELECT * FROM {table}") == []
     assert rows(store.path, "SELECT status FROM reconciliations WHERE id=?",
                 (store.status()["current_reconciliation"],)) == [("scanning",)]
+
+
+def test_malformed_tagged_imap_reply_stays_incomplete(authorized, provider):
+    store, _ = authorized
+    ca, endpoint, start = provider
+
+    def malformed(wire, incoming):
+        wire.sendall(b"* OK leadforge-synthetic IMAP\r\n")
+        tag = incoming.readline().split(b" ", 1)[0]
+        wire.sendall(tag + b" \r\n")
+
+    status = store.status()
+    server = start(malformed)
+    captured = decode(reconcile.inspect(store, account=SENDER, fixture_socket=endpoint, fixture_ca=ca))
+    server.result(timeout=5)
+    assert not any(captured["coverage"].values())
+    assert "Missing IMAP tagged status" in captured["mailbox"]["unavailable"][-1]
+    assert store.status() == status
+
+
+def test_same_batch_preallocated_id_pacing_and_caps_survive_restart(authorized, provider):
+    store, clock = authorized
+    store.authorize(launch(key="limited", cap=2))
+    first = serialized()
+    observed = []
+
+    def confirm_preallocated(stage):
+        if stage == b"AUTH":
+            observed.extend(rows(store.path, "SELECT message_id,state FROM attempts"))
+
+    server = provider[2](lambda wire, reader: smtp(wire, reader, hook=confirm_preallocated))
+    assert send(store, provider, first, launch_id="limited").state == "accepted"
+    assert server.result(timeout=5)[1] == first[1]
+    assert observed == [(first[0].id, "reserved")]
+    reopened = OperationalStore(store.path)
+    second = serialized(2)
+    with pytest.raises(Denied, match="Persistent pacing"):
+        send(reopened, provider, second, launch_id="limited")
+    clock[0] += 3
+    server = provider[2](lambda wire, reader: smtp(wire, reader, reject_at=b"RCPT TO:"))
+    assert send(reopened, provider, second, launch_id="limited").state == "rejected"
+    assert not server.result(timeout=5)[1]
+    clock[0] += 3
+    retry = replace(second[0], id="retry@example.test")
+    other_bytes = second[1].replace(second[0].id.encode(), retry.id.encode())
+    retry = replace(retry, payload_sha256=digest(other_bytes))
+    with pytest.raises(Denied, match="Sending cap"):
+        send(OperationalStore(store.path), provider, (retry, other_bytes), launch_id="limited")
+    assert len(rows(store.path, "SELECT * FROM reservations")) == 2
+
+
+def test_phase2_rejects_store_fixture_scan_and_wrong_mailbox(tmp_path, provider):
+    store = make_store(tmp_path / "store.db")
+    store.authorize(launch())
+    with pytest.raises(Denied, match="approved Phase 2 reconciliation"):
+        send(store, provider)
+    ca, socket_path, start = provider
+
+    def other_mailbox(wire, incoming):
+        wire.sendall(b"* OK other fixture mailbox\r\n")
+        login = incoming.readline()
+        tag, _, account, _ = login.split()
+        assert account == b'"elsewhere@example.test"'
+        wire.sendall(tag + b" OK login\r\n")
+        for line in iter(lambda: line_or_eof(incoming), b""):
+            tag, cmd = line.split(maxsplit=1)
+            if cmd == b"LOGOUT\r\n":
+                wire.sendall(b"* BYE closing\r\n" + tag + b" OK logout\r\n")
+                return
+            assert cmd.startswith(b"EXAMINE")
+            wire.sendall(b"* OK [UIDVALIDITY 1]\r\n* OK [UIDNEXT 1]\r\n" + tag + b" OK [READ-ONLY] examined\r\n")
+
+    server = start(other_mailbox)
+    inspected = reconcile.inspect(store, fixture_socket=socket_path, fixture_ca=ca, account="elsewhere@example.test")
+    server.result(timeout=5)
+    proposed = reconcile.review(store, inspected)
+    assert apply(store, proposed, approval(store, proposed)) == "clean"
+    with pytest.raises(Denied, match="mailbox differs"):
+        store.authorize(launch(key="new"))
+    assert rows(store.path, "SELECT * FROM reservations") == []
+
+
+def test_uid_conflict_keeps_previously_recorded_evidence(authorized, provider):
+    store, clock = authorized
+    approved, raw = serialized()
+    attempt = store.reserve("launch", approved)
+    store.arm(attempt)
+    sent = imap.FOLDERS["sent"]
+    all_mail = imap.FOLDERS["all_mail"]
+    first, _ = capture(store, provider, messages={sent: {99: (clock[0], raw)}, all_mail: {101: (clock[0], raw)}})
+    reviewed = reconcile.review(store, first)
+    assert apply(store, reviewed, approval(store, reviewed)) == "clean"
+    accepted = rows(store.path, "SELECT * FROM acceptances")
+    before = rows(store.path, "SELECT evidence FROM reconciliation_observations ORDER BY id")
+    assert len(before) == 2
+    changed, _ = capture(store, provider, messages={sent: {99: (clock[0], raw.replace(b".body", b".other"))}})
+    reviewed = reconcile.review(store, changed)
+    assert apply(store, reviewed, approval(store, reviewed)) == "blocked"
+    assert rows(store.path, "SELECT * FROM acceptances") == accepted
+    assert rows(store.path, "SELECT evidence FROM reconciliation_observations ORDER BY id") == before
+    assert any("conflicting immutable evidence" in detail for detail, in rows(store.path, "SELECT detail FROM quarantine"))
+
+
+def test_cli_read_only_dry_run_and_review_then_apply(authorized, provider, tmp_path, capsys):
+    store, _ = authorized
+    before = store.status()
+    path, proposed = tmp_path / "inspection.json", tmp_path / "review.json"
+    commands = ["--db", str(store.path)]
+    server = provider[2](imap_provider)
+    assert phase2.main([*commands, "dry-run", "--account", SENDER, "--fixture-socket", str(provider[1]),
+                        "--fixture-ca", str(provider[0]), "--output", str(path)]) == 0
+    server.result(timeout=5)
+    assert decode(capsys.readouterr().out.encode())["inspection_sha256"] == digest(path.read_bytes())
+    assert phase2.main([*commands, "review", "--inspection", str(path), "--output", str(proposed)]) == 0
+    assert store.status() == before
+    binding = decode(capsys.readouterr().out.encode())
+    args = ["--review", str(proposed), "--revision", str(binding["base_revision"]), "--digest", binding["review_sha256"]]
+    assert phase2.main([*commands, "approve", *args, "--decision", "Fixture operator reviewed exact bytes"]) == 0
+    grant = decode(capsys.readouterr().out.encode())["approval"]
+    assert phase2.main([*commands, "apply", *args, "--approval", str(grant)]) == 0
+    assert decode(capsys.readouterr().out.encode())["status"] == "clean"

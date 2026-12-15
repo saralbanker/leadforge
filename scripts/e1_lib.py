@@ -1174,6 +1174,16 @@ def text_body(msg: Message) -> str:
     return ""
 
 
+def dsn_original_messages(parts, parse_headers):
+    for part in parts:
+        if part.get_content_type() == "text/rfc822-headers":
+            yield parse_headers(part.get_payload(decode=True) or b"")
+        elif part.get_content_type() == "message/rfc822":
+            payload = part.get_payload()
+            if isinstance(payload, list):
+                yield from (message for message in payload if isinstance(message, Message))
+
+
 def parse_dsn(msg: Message):
     """Parse a delivery-status notification preserving per-recipient blocks, or return None if absent."""
     ds = next((p for p in msg.walk() if p.get_content_type() == "message/delivery-status"), None)
@@ -1208,18 +1218,10 @@ def parse_dsn(msg: Message):
     action = "failed" if "failed" in actions else ("delayed" if "delayed" in actions else (actions[0] if actions else ""))
     status = next((s for a, s in zip(actions, statuses) if a == action), "")
     msgids = []
-    for p in msg.walk():
-        ct = p.get_content_type()
-        inner = []
-        if ct == "text/rfc822-headers":
-            payload = p.get_payload(decode=True) or b""
-            inner = [email.message_from_bytes(payload)]
-        elif ct == "message/rfc822":
-            inner = [x for x in (p.get_payload() or []) if isinstance(x, Message)]
-        for m in inner:
-            mid = norm_msgid(m.get("Message-ID"))
-            if mid and mid not in msgids:
-                msgids.append(mid)
+    for original in dsn_original_messages(msg.walk(), email.message_from_bytes):
+        mid = norm_msgid(original.get("Message-ID"))
+        if mid and mid not in msgids:
+            msgids.append(mid)
     return {
         "action": action,
         "status": status,

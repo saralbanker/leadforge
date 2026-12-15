@@ -1,8 +1,8 @@
-import smtplib
 import pytest
 from unittest.mock import patch
 from leadforge.database import get_db_connection, initialize_database, uuidv7
 from leadforge.outreach.deliverer import SMTPEmailDeliverer
+from leadforge.quarantine import QuarantinedExecutionPathError
 from leadforge.outreach.dry_run import build_dry_run_report
 from leadforge.outreach.generator import compile_compliance_footer
 from leadforge.repositories.settings import SQLiteSettingsRepository, SettingsCache
@@ -15,46 +15,16 @@ def setup_db(tmp_path, monkeypatch):
     initialize_database()
 
 
-def test_ph001_smtp_4xx_retry_success():
-    """PH-001: Verifies 4xx temporary error retries up to 3 times before succeeding."""
+def test_ph001_quarantined_legacy_smtp_cannot_send_or_retry():
     deliverer = SMTPEmailDeliverer()
-
-    attempt_count = 0
-
-    def mock_send(msg, to_email):
-        nonlocal attempt_count
-        attempt_count += 1
-        if attempt_count < 3:
-            raise smtplib.SMTPResponseException(421, b"4.4.2 Connection timed out, retrying")
-        return None
-
-    with patch("leadforge.outreach.deliverer.SMTP_CONFIGURED", True):
-        with patch.object(deliverer, "_connect_and_send", side_effect=mock_send):
-            with patch("time.sleep") as mock_sleep:
-                deliverer.send_email("test@example.com", "Test Subject", "Test Body")
-                assert attempt_count == 3
-                assert mock_sleep.call_count == 2
+    with patch.object(deliverer, "_connect_and_send") as transport, patch("time.sleep") as pause:
+        with pytest.raises(QuarantinedExecutionPathError):
+            deliverer.send_email("test@example.test", "Fixture subject", "Fixture body")
+        transport.assert_not_called()
+        pause.assert_not_called()
 
 
-def test_ph001_smtp_5xx_permanent_no_retry():
-    """PH-001: Verifies 5xx permanent error fails immediately without retrying."""
-    deliverer = SMTPEmailDeliverer()
-
-    def mock_send(msg, to_email):
-        raise smtplib.SMTPResponseException(550, b"5.1.1 User unknown")
-
-    with patch("leadforge.outreach.deliverer.SMTP_CONFIGURED", True):
-        with patch.object(deliverer, "_connect_and_send", side_effect=mock_send):
-            with patch("time.sleep") as mock_sleep:
-                with pytest.raises(smtplib.SMTPResponseException) as exc:
-                    deliverer.send_email("baduser@example.com", "Test", "Test Body")
-                assert exc.value.smtp_code == 550
-                # Must fail on attempt 1 without sleeping/retrying
-                assert mock_sleep.call_count == 0
-
-
-def test_ph002_daily_send_safety_limit():
-    """PH-002: Verifies dispatcher halts when daily_send_limit is reached."""
+def test_ph002_legacy_settings_and_drafts_cannot_enable_delivery():
     repo = SQLiteSettingsRepository()
     repo.set("outreach.daily_send_limit", "2")
 
@@ -100,27 +70,18 @@ def test_ph002_daily_send_safety_limit():
     deliverer = SMTPEmailDeliverer()
 
     with patch("leadforge.outreach.deliverer.SMTP_CONFIGURED", True):
-        with patch.object(deliverer, "send_email", return_value="<test-msg-id@leadforge.ai>") as mock_send:
-            sent_count = deliverer.send_approved_drafts()
-            assert sent_count == 2
-            assert mock_send.call_count == 2
+        with patch.object(deliverer, "send_email") as mock_send:
+            with pytest.raises(QuarantinedExecutionPathError):
+                deliverer.send_approved_drafts()
+            mock_send.assert_not_called()
 
-    # Verify remaining 2 drafts remain APPROVED
     conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM email_drafts WHERE status = 'APPROVED'")
-    approved_remaining = cursor.fetchone()[0]
-    assert approved_remaining == 2
-
-    # Verify DAILY_SEND_LIMIT_REACHED event was recorded
-    cursor.execute("SELECT COUNT(*) FROM event_store WHERE event_type = 'DAILY_SEND_LIMIT_REACHED'")
-    limit_events = cursor.fetchone()[0]
-    assert limit_events > 0
+    assert conn.execute("SELECT COUNT(*) FROM email_drafts WHERE status='APPROVED'").fetchone()[0] == 4
+    assert conn.execute("SELECT COUNT(*) FROM email_drafts WHERE status='SENT'").fetchone()[0] == 0
     conn.close()
 
 
-def test_ph002_suppression_is_checked_before_smtp_dispatch():
-    """A newly suppressed approved draft must be cancelled without SMTP I/O."""
+def test_ph002_quarantined_legacy_dispatch_preserves_suppressed_draft():
     repo = SQLiteSettingsRepository()
     repo.set("outreach.daily_send_limit", "10")
     conn = get_db_connection()
@@ -134,14 +95,15 @@ def test_ph002_suppression_is_checked_before_smtp_dispatch():
 
     deliverer = SMTPEmailDeliverer()
     with patch.object(deliverer, "send_email") as send_email:
-        assert deliverer.send_approved_drafts() == 0
+        with pytest.raises(QuarantinedExecutionPathError):
+            deliverer.send_approved_drafts()
         send_email.assert_not_called()
 
     conn = get_db_connection()
     row = conn.execute("SELECT status, error_message FROM email_drafts WHERE id = ?", (draft_id,)).fetchone()
     conn.close()
-    assert row["status"] == "CANCELLED"
-    assert row["error_message"] == "Recipient suppressed before dispatch"
+    assert row["status"] == "APPROVED"
+    assert row["error_message"] is None
 
 
 def test_pre_send_dry_run_reports_eligibility_without_sending(monkeypatch):

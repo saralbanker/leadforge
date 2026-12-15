@@ -164,7 +164,7 @@ class SMTPEmailDeliverer:
         """
         raise_quarantined(
             "leadforge.outreach.deliverer.SMTPEmailDeliverer.send_email",
-            "Un-gated SMTP send is disabled; use authoritative 8-gate e1_send dispatch.",
+            "Un-gated SMTP send is disabled; use the SQLite sandbox adapter.",
         )
         cfg = self.refresh_config()
         if not cfg["is_configured"]:
@@ -245,7 +245,7 @@ class SMTPEmailDeliverer:
         """
         raise_quarantined(
             "leadforge.outreach.deliverer.SMTPEmailDeliverer.send_approved_drafts",
-            "Un-gated SQLite draft delivery is disabled; use authoritative 8-gate e1_send dispatch.",
+            "Un-gated SQLite draft delivery is disabled; use the SQLite sandbox adapter.",
         )
         if not self._delivery_lock.acquire(blocking=False):
             logger.warning("SMTP email delivery is already in progress. Skipping duplicate execution.")

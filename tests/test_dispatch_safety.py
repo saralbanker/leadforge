@@ -267,36 +267,14 @@ def test_acc03_concurrent_dispatch_lock_prevents_double_send(tmp_path):
         lock_f.close()
 
 
-def test_acc04_ambiguous_smtp_outcome_marks_ambiguous_and_blocks_retry(tmp_path, monkeypatch):
+def test_acc04_ambiguous_smtp_outcome_marks_ambiguous_and_blocks_retry(tmp_path):
     """ACC-04: Post-DATA disconnect raises AmbiguousDeliveryError, marks ambiguous, never retries."""
     now = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
     truth, app_root = _init_truth_repo(tmp_path, now=now)
 
-    # Real deliverer with mocked smtplib.SMTP throwing post-DATA disconnect
-    class _DisconnectingSMTP:
-        def __init__(self, *a, **kw):
-            pass
+    from leadforge.outreach.deliverer import AmbiguousDeliveryError
 
-        def ehlo(self):
-            pass
-
-        def starttls(self, context=None):
-            pass
-
-        def login(self, u, p):
-            pass
-
-        def sendmail(self, frm, to, payload):
-            raise smtplib.SMTPServerDisconnected("EOF after DATA")
-
-        def quit(self):
-            pass
-
-    monkeypatch.setattr(smtplib, "SMTP", _DisconnectingSMTP)
-    monkeypatch.setenv("SMTP_HOST", "smtp.mock.local")
-    monkeypatch.setenv("SMTP_USERNAME", "orvionstudio.co@gmail.com")
-    monkeypatch.setenv("SMTP_PASSWORD", "test-secret")
-    monkeypatch.setenv("SMTP_FROM_EMAIL", "orvionstudio.co@gmail.com")
+    deliverer = _FakeDeliverer(fail_exc=AmbiguousDeliveryError("Fixture lost its final SMTP reply"))
 
     rc = S.main(
         ["--cohort", "E1_TEST", "--live"],
@@ -304,7 +282,7 @@ def test_acc04_ambiguous_smtp_outcome_marks_ambiguous_and_blocks_retry(tmp_path,
         now_fn=lambda: now,
         sleep_fn=lambda _: None,
         input_fn=lambda _: "SEND 1",
-        deliverer_factory=SMTPEmailDeliverer,
+        deliverer_factory=lambda: deliverer,
         app_root=app_root,
     )
     assert rc == 3
@@ -320,11 +298,12 @@ def test_acc04_ambiguous_smtp_outcome_marks_ambiguous_and_blocks_retry(tmp_path,
         now_fn=lambda: now,
         sleep_fn=lambda _: None,
         input_fn=lambda _: "SEND 1",
-        deliverer_factory=SMTPEmailDeliverer,
+        deliverer_factory=lambda: deliverer,
         app_root=app_root,
     )
     assert rc2 == 0
     assert len(L.read_attempts(truth / "attempts.csv")) == 2
+    assert len(deliverer.calls) == 1
 
 
 def test_acc05_stale_launch_stop_expired_stale_reconcile_and_quarantine_block(tmp_path):

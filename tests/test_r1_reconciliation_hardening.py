@@ -182,9 +182,9 @@ def test_r1_attempt_quarantine_triage_and_verified_sent_resolution(tmp_path):
     assert sum(1 for r in L.read_attempts(truth / "attempts.csv") if r["attempt_id"] == "att_lost_2") == 3
 
     # Explicit triage transitions att_lost_2 -> reconciled_rejected and clears blocking
-    R.triage_attempt(truth, "att_lost_2", "reconciled_rejected", "confirmed not in Sent", now=NOW)
+    R._triage_fixture_attempt(truth, "att_lost_2", "reconciled_rejected", "confirmed not in Sent", now=NOW)
     with pytest.raises(ValueError):
-        R.triage_attempt(truth, "att_lost_2", "reconciled_sent", "cannot transition from terminal", now=NOW)
+        R._triage_fixture_attempt(truth, "att_lost_2", "reconciled_sent", "cannot transition from terminal", now=NOW)
 
     rc3 = R.main([], source=L.ImapSource(client=_FakeReadOnlyImapClient(folders)), truth=truth, now=NOW, identity=IDENT)
     assert rc3 == 0

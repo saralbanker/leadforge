@@ -8,11 +8,12 @@ import re
 import time
 
 from scripts import e1_reply_classifier as classifier
+from scripts.e1_lib import dsn_original_messages
 
 from . import imap, store as persistence
 from .database import connect, require_schema
 from .store import Denied, MAX_INSPECTION_AGE, canonical_json, require
-from .synthetic import MAX_PAYLOAD, address_header, check_deadline, decode, digest, encode, header
+from .synthetic import MAX_ARTIFACT, MAX_PAYLOAD, address_header, check_deadline, decode, digest, encode, header
 from .synthetic import message_id, parse_mail, synthetic_address
 from .validation import HEX
 
@@ -46,8 +47,7 @@ def _uint(value):
     return type(value) is int and 0 < value <= MAX_UID
 
 
-def _mailbox(raw, captured, deadline):
-    manifest = decode(raw)
+def _mailbox(manifest, deadline):
     require(manifest['format'] == 'leadforge-imap-capture-v1', 'Synthetic IMAP capture required')
     account = synthetic_address(manifest['account'])
     folders = manifest['folders']
@@ -67,8 +67,8 @@ def _mailbox(raw, captured, deadline):
         for item in folder['messages']:
             check_deadline(deadline)
             uid, timestamp = item['uid'], item['internaldate']
-            require(_uint(uid) and uid < uidnext and uid not in uids
-                    and type(timestamp) is int and 0 < timestamp <= captured, 'Invalid UID or INTERNALDATE evidence')
+            require(_uint(uid) and uid < uidnext and uid not in uids and type(timestamp) is int,
+                    'Invalid UID or INTERNALDATE evidence')
             uids.add(uid)
             mail = b64decode(item['raw_b64'], validate=True)
             require(0 < len(mail) <= MAX_PAYLOAD, 'Invalid mailbox message size')
@@ -78,6 +78,9 @@ def _mailbox(raw, captured, deadline):
                             internaldate=timestamp, raw_sha256=digest(mail))
             observations.append(_Observation(key, role, evidence, mail))
     check_deadline(deadline)
+    peer = manifest['peer_certificate_sha256']
+    require(not all(coverage.values()) or (isinstance(peer, str) and HEX.fullmatch(peer)),
+            'Verified TLS peer missing from complete IMAP evidence')
     return account, coverage, sorted(observations, key=lambda item: item.key)
 
 
@@ -90,6 +93,9 @@ def inspect(store, *, fixture_socket, fixture_ca, account):
     capture = imap.scan(store, fixture_socket=fixture_socket, fixture_ca=fixture_ca, account=account,
                         deadline=deadline)
     captured = persistence._now()
+    for folder in capture['folders'].values():
+        if any(not 0 < item['internaldate'] <= captured for item in folder['messages']):
+            folder.update(complete=False, unavailable='INTERNALDATE falls outside the inspection interval')
     coverage = {role: folder['complete'] for role, folder in capture['folders'].items()}
     return encode(dict(format='leadforge-inspection-v1', database=identity, base_revision=base,
                        captured_at=captured, mailbox=capture, coverage=coverage))
@@ -117,12 +123,7 @@ def _is_dsn(mail):
 
 
 def _dsn_original(parts):
-    originals = []
-    for part in parts:
-        if part.get_content_type() == 'message/rfc822':
-            originals.extend(part.get_payload())
-        elif part.get_content_type() == 'text/rfc822-headers':
-            originals.append(parse_mail(part.get_payload(decode=True) or b''))
+    originals = list(dsn_original_messages(parts, parse_mail))
     require(len(originals) == 1 and not originals[0].defects, 'DSN must contain one exact original header block')
     return originals[0]
 
@@ -157,7 +158,7 @@ def _dsn_effect(mail, accepted, sent_proofs):
             entries.append((action, status))
     require(entries and len(set(entries)) == 1, 'Missing or conflicting recipient-specific DSN blocks')
     action, status = entries[0]
-    require(DSN_STATUS.fullmatch(status) and (action, status[0]) in {('failed', '5'), ('delayed', '4')},
+    require(DSN_STATUS.fullmatch(status) and (action == 'failed' or (action == 'delayed' and status[0] == '4')),
             'Unclassified recipient-specific DSN status')
     return mid, identity, action, status
 
@@ -175,7 +176,9 @@ class _Review:
         self.accepted = _accepted_index(db, account)
         self.sent_proofs = {}
         self.conflicts = set()
-        self.open_quarantine = {row[0] for row in db.execute('SELECT id FROM quarantine WHERE resolution IS NULL')}
+        self.open_quarantine = {row['id']: dict(row) for row in db.execute('''
+            SELECT id, detail, source FROM quarantine WHERE resolution IS NULL ORDER BY id
+        ''')}
         self.effects = dict(observations=[], quarantines=[], dispositions={}, resolutions=[], adoptions=[],
                             suppressions=[], sequence_blocks=[])
 
@@ -229,7 +232,7 @@ class _Review:
             recipient = identity['recipient']
             proof = _evidence(item, original_message_id=mid, recipient=recipient, action=action, status=status,
                               sent_source=self.sent_proofs[mid], accepted_source=identity['acceptance_evidence'])
-            if action == 'failed':
+            if action == 'failed' and status.startswith('5.'):
                 self.effects['suppressions'].append(('email', recipient, 'HARD_BOUNCE_5XX', proof))
             if identity['campaign'] is not None:
                 self.effects['sequence_blocks'].append((identity['campaign'], identity['business'], recipient, proof))
@@ -256,8 +259,8 @@ class _Review:
             self.quarantine(item, 'Reply evidence has no exact message identity')
 
 
-def _plan(db, raw, captured, deadline):
-    account, coverage, observations = _mailbox(raw, captured, deadline)
+def _plan(db, manifest, captured, deadline):
+    account, coverage, observations = _mailbox(manifest, deadline)
     plan = _Review(db, account)
     sent = defaultdict(list)
     inbound = defaultdict(list)
@@ -270,25 +273,40 @@ def _plan(db, raw, captured, deadline):
             plan.quarantine(item, 'Previously recorded UID has conflicting immutable evidence')
             continue
         plan.effects['observations'].append((item.key, item.evidence))
-        mail = parse_mail(item.raw)
+        if not 0 < item.evidence['internaldate'] <= captured:
+            stable = False
+            plan.quarantine(item, 'Invalid INTERNALDATE for the inspected mailbox')
+            continue
+        mail = None
+        outbound = item.role == 'sent'
         try:
-            if item.role == 'sent' or (item.role == 'trash' and address_header(mail, 'From') == account):
+            mail = parse_mail(item.raw)
+            if not outbound:
+                try:
+                    outbound = address_header(mail, 'From') == account
+                except ValueError:
+                    # A malformed apparent reply or DSN is handled by its stricter correlation below.
+                    pass
+            if outbound:
                 mid, sender, recipient = _sent_identity(mail, account)
                 sent[mid].append((sender, recipient, item))
             else:
                 mid = message_id(mail, optional=True)
                 inbound[mid or item.evidence['raw_sha256']].append((item, mail))
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             plan.quarantine(item, exc)
-            if item.role == 'sent':
+            if outbound and mail is not None:
                 try:
                     plan.conflicts.add(message_id(mail))
                 except Denied:
                     # No unique Message-ID is available to identify affected dispositions.
                     stable = False
+            elif outbound:
+                stable = False
 
     if stable:
         sent_hashes = {item.evidence['raw_sha256'] for copies in sent.values() for _, _, item in copies}
+        plan.conflicts.update(sent.keys() & inbound.keys())
         for mid, candidates in sorted(sent.items()):
             check_deadline(deadline)
             try:
@@ -301,9 +319,9 @@ def _plan(db, raw, captured, deadline):
                 plan.conflicts.add(mid)
                 for _, _, item in candidates:
                     plan.quarantine(item, exc, message_id=mid)
-        for copies in inbound.values():
+        for mid, copies in inbound.items():
             check_deadline(deadline)
-            if len({item.evidence['raw_sha256'] for item, _ in copies}) > 1:
+            if mid in sent or len({item.evidence['raw_sha256'] for item, _ in copies}) > 1:
                 for item, _ in copies:
                     plan.quarantine(item, 'Conflicting inbound Message-ID evidence')
                 continue
@@ -312,7 +330,7 @@ def _plan(db, raw, captured, deadline):
                 continue
             try:
                 plan.inbound(item, mail)
-            except (ValueError, TypeError, LookupError) as exc:
+            except (ValueError, TypeError, LookupError, RecursionError) as exc:
                 plan.quarantine(item, exc)
     if not stable or not all(coverage.values()):
         for key in ('resolutions', 'adoptions', 'suppressions', 'sequence_blocks'):
@@ -324,12 +342,16 @@ def _plan(db, raw, captured, deadline):
         key = f"attempt:{attempt['id']}"
         if attempt['state'] in UNRESOLVED and attempt['id'] not in resolved and key not in plan.open_quarantine:
             plan.effects['quarantines'].append((key, 'Attempt lacks exact transmission evidence', canonical_json(dict(attempt))))
+    resolved_keys = {f'attempt:{attempt}' for attempt in resolved} | plan.effects['dispositions'].keys()
+    pending = {key: entry for key, entry in plan.open_quarantine.items() if key not in resolved_keys}
+    pending.update({key: dict(id=key, detail=detail, source=source) for key, detail, source in plan.effects['quarantines']})
     check_deadline(deadline)
-    return coverage, plan.effects
+    return coverage, plan.effects, list(pending.values())
 
 
 def _review(store, inspection, *, approval=None):
     deadline = time.monotonic() + SCAN_TIMEOUT
+    require(type(inspection) is bytes and len(inspection) <= MAX_ARTIFACT, 'Invalid inspection bytes')
     inspected = decode(inspection)
     require(inspection == encode(inspected) and inspected['format'] == 'leadforge-inspection-v1',
             'Invalid inspection artifact')
@@ -341,10 +363,10 @@ def _review(store, inspection, *, approval=None):
         require(type(base) is int and inspected['database'] == identity
                 and ctl['revision'] == (base if approval is None else approval),
                 'Stale inspection or wrong scratch database')
-        coverage, effects = _plan(db, encode(inspected['mailbox']), inspected['captured_at'], deadline)
+        coverage, effects, blockers = _plan(db, inspected['mailbox'], inspected['captured_at'], deadline)
         require(inspected['coverage'] == coverage, 'Inspection coverage differs from mailbox evidence')
         result = encode(dict(format='leadforge-review-v1', inspection=inspected, inspection_sha256=digest(inspection),
-                             coverage=coverage, effects=effects))
+                             coverage=coverage, effects=effects, remaining_blockers=blockers))
         check_deadline(deadline)
         return result
 
@@ -355,7 +377,8 @@ def review(store, inspection):
 
 
 def _reviewed(raw, approved_sha256, expected_revision):
-    require(type(raw) is bytes and isinstance(approved_sha256, str) and HEX.fullmatch(approved_sha256)
+    require(type(raw) is bytes and len(raw) <= MAX_ARTIFACT
+            and isinstance(approved_sha256, str) and HEX.fullmatch(approved_sha256)
             and digest(raw) == approved_sha256, 'Reviewed digest missing or mismatched')
     reviewed = decode(raw)
     require(reviewed['format'] == 'leadforge-review-v1' and type(expected_revision) is int

@@ -63,6 +63,7 @@ def main(argv=None):
             proposed = decode(artifact)
             result = {"review_sha256": digest(artifact), "coverage": proposed["coverage"],
                       "base_revision": proposed["inspection"]["base_revision"],
+                      "remaining_blockers": [item["id"] for item in proposed["remaining_blockers"]],
                       "effects": {key: len(items) for key, items in proposed["effects"].items()}}
         elif args.command in {"approve", "apply"}:
             raw = read_fixture(args.review, deadline=deadline)

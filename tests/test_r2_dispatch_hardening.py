@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import smtplib
 import sys
 from datetime import datetime, timedelta, timezone
@@ -123,7 +122,7 @@ def test_r2_deliverer_refuses_caller_booleans_without_truth_and_reservation(tmp_
         now_fn=lambda: NOW,
     )
     # Without truth_lock held -> refused
-    with pytest.raises(SendGateRefused, match="truth_lock"):
+    with pytest.raises(SendGateRefused, match="quarantined"):
         deliv.dispatch_authorized_email(
             to_email="sales@acmepumps.in",
             subject="Acme Pumps enquiry check",
@@ -133,7 +132,7 @@ def test_r2_deliverer_refuses_caller_booleans_without_truth_and_reservation(tmp_
         )
     # With truth_lock held, mismatched body -> refused
     with L.truth_lock(truth, blocking=False):
-        with pytest.raises(SendGateRefused, match="reservation"):
+        with pytest.raises(SendGateRefused, match="quarantined"):
             deliv.dispatch_authorized_email(
                 to_email="sales@acmepumps.in",
                 subject="Acme Pumps enquiry check",
@@ -143,12 +142,12 @@ def test_r2_deliverer_refuses_caller_booleans_without_truth_and_reservation(tmp_
             )
 
 
-def test_r2_smtp_security_tls_465_and_no_plaintext_or_db_fallback(tmp_path, monkeypatch):
+def test_r2_legacy_smtp_refuses_plaintext_db_and_tls_settings(tmp_path, monkeypatch):
     truth, _ = _init_truth_repo(tmp_path, now=NOW)
     # Plaintext SMTP refused
     _set_smtp_env(monkeypatch, use_tls="false", port="587")
     monkeypatch.setenv("LEADFORGE_SEND_MODE", "LIVE")
-    with pytest.raises(SendGateRefused, match="plaintext"):
+    with pytest.raises(SendGateRefused, match="quarantined"):
         SMTPEmailDeliverer().dispatch_authorized_email(
             to_email="sales@acmepumps.in",
             subject="s",
@@ -175,7 +174,7 @@ def test_r2_smtp_security_tls_465_and_no_plaintext_or_db_fallback(tmp_path, monk
     repo.set("smtp.username", "dbu")
     repo.set("smtp.password", "dbp")
     repo.set("smtp.from_email", "orvionstudio.co@gmail.com")
-    with pytest.raises(SendGateRefused, match="SQLite"):
+    with pytest.raises(SendGateRefused, match="quarantined"):
         SMTPEmailDeliverer().dispatch_authorized_email(
             to_email="sales@acmepumps.in",
             subject="s",
@@ -195,7 +194,7 @@ def test_r2_smtp_security_tls_465_and_no_plaintext_or_db_fallback(tmp_path, monk
             now_utc=NOW,
         )
 
-    # Port 465 SMTP_SSL receives verified ssl_context
+    # A port 465 configuration cannot reopen the historical transport.
     ssl_contexts = []
 
     class _FakeSSL:
@@ -215,87 +214,9 @@ def test_r2_smtp_security_tls_465_and_no_plaintext_or_db_fallback(tmp_path, monk
     monkeypatch.delenv("LEADFORGE_SEND_MODE", raising=False)
     _set_smtp_env(monkeypatch, use_tls="false", port="465")
     sent_rc = S.main(["--cohort", "E1_TEST", "--live"], truth=truth, app_root=tmp_path / "app", now_fn=lambda: NOW, input_fn=lambda _: "SEND 1")
-    assert sent_rc == 0
-    assert len(ssl_contexts) == 1
-    assert ssl_contexts[0] is not None and ssl_contexts[0].check_hostname is True
-    assert ssl_contexts[0].verify_mode == L.ssl.CERT_REQUIRED
-
-
-def test_r2_preallocated_msgid_and_same_batch_freshness_and_pacing(tmp_path, monkeypatch):
-    _set_smtp_env(monkeypatch)
-    sent_msgs = []
-
-    class _FakeSMTP:
-        def __init__(self, *a, **kw):
-            pass
-
-        def ehlo(self):
-            pass
-
-        def starttls(self, *, context):
-            pass
-
-        def login(self, u, p):
-            pass
-
-        def sendmail(self, frm, to, payload):
-            sent_msgs.append(payload)
-            return {}
-
-        def quit(self):
-            pass
-
-    monkeypatch.setattr(smtplib, "SMTP", _FakeSMTP)
-    truth, app = _init_truth_repo(tmp_path, now=NOW)
-    # Expand cohort to 2 rows and set send_delay_seconds: 30-30
-    cohort_csv = truth / "cohorts" / "E1_TEST.list.csv"
-    first = L.read_rows(cohort_csv)[0]
-    second = dict(first, business_id="biz-2", email="buyer@other.example")
-    L.append_row(cohort_csv, S.LIST_COLS, second)
-    digest = L.sha256_file(cohort_csv)
-    freeze_md = truth / "cohorts" / "E1_TEST.md"
-    old_digest = L.parse_freeze(freeze_md)["list_sha256"]
-    freeze_md.write_text(
-        freeze_md.read_text().replace(old_digest, digest).replace("n: 1", "n: 2").replace("send_delay_seconds: 0-0", "send_delay_seconds: 30-30"),
-        encoding="utf-8",
-    )
-    # Update LAUNCH_AUTH list_sha256
-    dec = truth / "decisions.md"
-    lines = dec.read_text().splitlines()
-    rec = json.loads(lines[-1].split(": ", 1)[1])
-    rec["list_sha256"] = digest
-    lines[-1] = "LAUNCH_AUTH: " + json.dumps(rec)
-    dec.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    L.git(truth, "add", "-A")
-    L.git(truth, "commit", "-qm", "two rows with pacing")
-
-    clock = [NOW]
-    sleeps = []
-
-    def advance_sleep(sec):
-        sleeps.append(sec)
-        clock[0] += timedelta(seconds=sec)
-
-    # Invocation 1 sends 1 message at NOW (later than reconcile ts NOW-1h)
-    rc1 = S.main(
-        ["--cohort", "E1_TEST", "--live", "--limit", "1"],
-        truth=truth, app_root=app, now_fn=lambda: clock[0], sleep_fn=advance_sleep, input_fn=lambda _: "SEND 1",
-    )
-    assert rc1 == 0
-    assert len(sent_msgs) == 1
-    # Verify initiated row ALREADY had the pre-allocated Message-ID!
-    attempts = L.read_attempts(truth / "attempts.csv")
-    assert attempts[0]["status"] == "initiated" and attempts[0]["message_id"] == attempts[1]["message_id"] != ""
-
-    # Invocation 2 10 seconds later: must enforce remaining 20s pacing AND allow same-batch send 1 newer than reconcile
-    clock[0] += timedelta(seconds=10)
-    rc2 = S.main(
-        ["--cohort", "E1_TEST", "--live", "--limit", "1"],
-        truth=truth, app_root=app, now_fn=lambda: clock[0], sleep_fn=advance_sleep, input_fn=lambda _: "SEND 1",
-    )
-    assert rc2 == 0
-    assert len(sent_msgs) == 2
-    assert any(abs(s - 20.0) < 0.5 for s in sleeps)
+    assert sent_rc == 2
+    assert ssl_contexts == []
+    assert not L.read_attempts(truth / "attempts.csv")
 
 
 def test_r2_stop_supersedes_prior_launch_auth_and_unknown_dnc_fails_closed(tmp_path):

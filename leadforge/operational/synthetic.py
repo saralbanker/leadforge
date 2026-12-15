@@ -152,8 +152,14 @@ class FixtureWire:
         return remaining
 
     def send(self, payload, deadline):
-        self.socket.settimeout(self.remaining(deadline))
-        self.socket.sendall(payload)
+        # SSLSocket.sendall may restart its timeout on every partial write.
+        pending = memoryview(payload)
+        while pending:
+            self.socket.settimeout(self.remaining(deadline))
+            amount = self.socket.send(pending[:16384])
+            if not amount:
+                raise ProtocolError('Synthetic provider stopped accepting writes')
+            pending = pending[amount:]
 
     def _receive(self, size, deadline):
         self.socket.settimeout(self.remaining(deadline))

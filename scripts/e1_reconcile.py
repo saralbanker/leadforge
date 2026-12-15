@@ -960,7 +960,7 @@ def _publish_failed_state(truth: Path, now: datetime, identity: str, error_detai
         L.git_commit_owned(truth, ["reconcile_state.json"], f"reconcile failed {state['ts_utc']}")
 
 
-def triage_attempt(
+def _triage_fixture_attempt(
     truth: Path,
     attempt_id: str,
     outcome: str,
@@ -1029,7 +1029,7 @@ def main(argv=None, source=None, truth=None, now=None, identity=None) -> int:
     if args.triage_attempt:
         if not args.outcome:
             ap.error("--triage-attempt requires --outcome")
-        triage_attempt(truth, args.triage_attempt, args.outcome, args.note, now=now)
+        _triage_fixture_attempt(truth, args.triage_attempt, args.outcome, args.note, now=now)
         print(f"triaged {args.triage_attempt} -> {args.outcome}")
         return 0
 
