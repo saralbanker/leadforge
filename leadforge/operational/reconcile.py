@@ -1,4 +1,4 @@
-"""Inspect synthetic mailbox evidence, review effects, and apply exact approved bytes."""
+"""Inspect mailbox evidence, review effects, and apply exact approved bytes."""
 
 from base64 import b64decode
 from collections import defaultdict
@@ -12,13 +12,16 @@ from scripts.e1_lib import dsn_original_messages
 
 from . import imap, store as persistence
 from .database import connect, require_schema
+from .provider import Provider, account_address, folder_names
+from .sent_evidence import correlate
 from .store import Denied, MAX_INSPECTION_AGE, canonical_json, require
 from .synthetic import MAX_ARTIFACT, MAX_PAYLOAD, address_header, check_deadline, decode, digest, encode, header
-from .synthetic import message_id, parse_mail, synthetic_address
-from .validation import HEX
+from .synthetic import message_id, parse_mail, synthetic_address, wire_address
+from .validation import DOMAIN, HEX
 
 SCAN_TIMEOUT = 10.0
 MAX_UID = 2**32 - 1
+TCP_CAPTURE = "leadforge-imap-capture-v2"
 DSN_STATUS = re.compile(r'[45]\.\d{1,3}\.\d{1,3}')
 UNRESOLVED = frozenset({'reserved', 'armed', 'ambiguous', 'quarantined'})
 
@@ -48,21 +51,31 @@ def _uint(value):
 
 
 def _mailbox(manifest, deadline):
-    require(manifest['format'] == 'leadforge-imap-capture-v1', 'Synthetic IMAP capture required')
-    account = synthetic_address(manifest['account'])
+    production_shape = manifest['format'] == TCP_CAPTURE
+    require(production_shape or manifest['format'] == 'leadforge-imap-capture-v1', 'Unknown IMAP capture format')
+    account = account_address(manifest['account']) if production_shape else synthetic_address(manifest['account'])
     folders = manifest['folders']
     require(isinstance(folders, dict) and folders.keys() == imap.FOLDERS.keys(), 'Missing or unknown folder role')
+    if production_shape:
+        folder_names({role: folder['id'] for role, folder in folders.items()})
+        require(isinstance(manifest['tls_hostname'], str) and DOMAIN.fullmatch(manifest['tls_hostname']),
+                'Missing verified TLS hostname')
     coverage = {}
     observations = []
     for role, folder in sorted(folders.items()):
         folder_id, validity, uidnext = folder['id'], folder.get('uidvalidity'), folder.get('uidnext')
         complete = folder['complete']
-        require(folder_id == imap.FOLDERS[role] and type(complete) is bool
+        require((production_shape or folder_id == imap.FOLDERS[role]) and type(complete) is bool
                 and isinstance(folder['messages'], list) and isinstance(folder['unavailable'], str)
                 and bool(folder['unavailable']) != complete, 'Invalid or aliased folder coverage')
         coverage[role] = complete
         if complete or folder['messages']:
             require(_uint(validity) and _uint(uidnext), 'Missing captured UID metadata')
+        if production_shape and complete:
+            require(type(folder['exists']) is int and type(folder['uid_scanned_through']) is int
+                    and folder['uid_scanned_through'] == uidnext - 1
+                    and folder['exists'] == len(folder['messages']) < uidnext,
+                    'Complete provider folder requires the full captured UID window')
         uids = set()
         for item in folder['messages']:
             check_deadline(deadline)
@@ -79,19 +92,52 @@ def _mailbox(manifest, deadline):
             observations.append(_Observation(key, role, evidence, mail))
     check_deadline(deadline)
     peer = manifest['peer_certificate_sha256']
-    require(not all(coverage.values()) or (isinstance(peer, str) and HEX.fullmatch(peer)),
+    require(not (observations or all(coverage.values())) or (isinstance(peer, str) and HEX.fullmatch(peer)),
             'Verified TLS peer missing from complete IMAP evidence')
     return account, coverage, sorted(observations, key=lambda item: item.key)
 
 
-def inspect(store, *, fixture_socket, fixture_ca, account):
-    """Capture a local provider's original IMAP bytes and the pre-scan SQLite revision."""
-    deadline = time.monotonic() + SCAN_TIMEOUT
-    account = synthetic_address(account)
-    with _view(store) as (_, ctl, identity):
+def _previous_folders(db, account):
+    previous = {}
+    for role in imap.FOLDERS:
+        row = db.execute("""
+            SELECT json_extract(evidence, '$.mailbox_hostname') AS hostname,
+                   json_extract(evidence, ?) AS folder
+            FROM reconciliations WHERE status IN ('clean','blocked') AND id LIKE 'phase2-%'
+              AND json_extract(evidence, '$.account') = ?
+              AND json_extract(evidence, '$.mailbox_format') = ?
+              AND json_extract(evidence, ?) = 1
+            ORDER BY start_revision DESC LIMIT 1
+        """, (f'$.mailbox_folders.{role}', account, TCP_CAPTURE, f'$.coverage.{role}')).fetchone()
+        if row:
+            previous[role] = (row['hostname'], decode(row['folder'].encode()))
+    return previous
+
+
+def _changed_folders(manifest, previous):
+    """Compare with the last applied complete capture in each role for this account."""
+    for role, (hostname, prior) in previous.items():
+        current = manifest['folders'][role]
+        if current['complete'] and (manifest['tls_hostname'] != hostname or current['id'] != prior['id']
+                                     or current['uidvalidity'] != prior['uidvalidity']
+                                     or current['uidnext'] < prior['uidnext']):
+            yield role
+
+
+def inspect(store, *, fixture_socket=None, fixture_ca=None, account=None, provider=None):
+    """Capture provider IMAP bytes and bind them to the pre-scan SQLite revision."""
+    require((provider is None and fixture_socket is not None and fixture_ca is not None and account is not None)
+            or (type(provider) is Provider and provider.protocol == 'imap'
+                and fixture_socket is None and fixture_ca is None and account is None), 'Choose one IMAP transport')
+    deadline = time.monotonic() + (SCAN_TIMEOUT if provider is None else provider.deadlines.total)
+    account = synthetic_address(account) if provider is None else provider.account
+    with _view(store) as (db, ctl, identity):
         base = ctl['revision']
+        previous = _previous_folders(db, account) if provider is not None else {}
     capture = imap.scan(store, fixture_socket=fixture_socket, fixture_ca=fixture_ca, account=account,
-                        deadline=deadline)
+                        deadline=deadline, provider=provider)
+    for role in _changed_folders(capture, previous):
+        capture['folders'][role].update(complete=False, unavailable='Mailbox folder identity or UID epoch changed')
     captured = persistence._now()
     for folder in capture['folders'].values():
         if any(not 0 < item['internaldate'] <= captured for item in folder['messages']):
@@ -105,13 +151,14 @@ def _evidence(observation, **facts):
     return canonical_json(dict(observation=observation.key, role=observation.role, **observation.evidence, **facts))
 
 
-def _sent_identity(mail, account):
+def _sent_identity(mail, account, *, synthetic):
     require(not any(part.defects for part in mail.walk())
             and not any(key.lower() in {'cc', 'bcc'} or key.lower().startswith('resent-') for key in mail.keys()),
             'Malformed or ambiguous Sent headers')
-    sender, recipient = address_header(mail, 'From'), address_header(mail, 'To')
+    sender = address_header(mail, 'From', synthetic=synthetic)
+    recipient = address_header(mail, 'To', synthetic=synthetic)
     mid = message_id(mail)
-    require(sender == account and mid.endswith('.test'), 'Sent identity differs from synthetic mailbox')
+    require(sender == account and (not synthetic or mid.endswith('.test')), 'Sent identity differs from mailbox')
     return mid, sender, recipient
 
 
@@ -128,7 +175,7 @@ def _dsn_original(parts):
     return originals[0]
 
 
-def _dsn_effect(mail, accepted, sent_proofs):
+def _dsn_effect(mail, accepted, sent_proofs, *, synthetic):
     require(mail.get_content_type() == 'multipart/report' and mail.get_param('report-type') == 'delivery-status'
             and not any(part.defects for part in mail.walk()), 'Malformed delivery-status report')
     parts = list(mail.iter_parts())
@@ -139,9 +186,9 @@ def _dsn_effect(mail, accepted, sent_proofs):
     identity = accepted.get(mid)
     require(identity and mid in sent_proofs, 'DSN lacks an exact accepted Sent identity')
     if original.get_all('From'):
-        require(address_header(original, 'From') == identity['sender'], 'DSN original sender conflicts with Sent')
+        require(address_header(original, 'From', synthetic=synthetic) == identity['sender'], 'DSN original sender conflicts with Sent')
     if original.get_all('To'):
-        require(address_header(original, 'To') == identity['recipient'], 'DSN original recipient conflicts with Sent')
+        require(address_header(original, 'To', synthetic=synthetic) == identity['recipient'], 'DSN original recipient conflicts with Sent')
     entries = []
     for block in reports[0].get_payload():
         named = set()
@@ -150,7 +197,7 @@ def _dsn_effect(mail, accepted, sent_proofs):
             if value is not None:
                 kind, _, address = value.partition(';')
                 require(kind.strip().lower() == 'rfc822' and address.strip(), 'Invalid named DSN recipient')
-                named.add(synthetic_address(address.strip()))
+                named.add(synthetic_address(address.strip()) if synthetic else wire_address(address.strip()))
         if identity['recipient'] in named:
             require(len(named) == 1, 'Conflicting names in the recipient DSN block')
             action = str(header(block, 'Action')).strip().lower()
@@ -171,8 +218,9 @@ def _accepted_index(db, account):
 
 
 class _Review:
-    def __init__(self, db, account):
+    def __init__(self, db, account, *, synthetic):
         self.db = db
+        self.synthetic = synthetic
         self.accepted = _accepted_index(db, account)
         self.sent_proofs = {}
         self.conflicts = set()
@@ -185,7 +233,7 @@ class _Review:
     def quarantine(self, item, reason, **facts):
         self.effects['quarantines'].append((item.key, str(reason), _evidence(item, **facts)))
 
-    def sent(self, mid, sender, recipient, item):
+    def sent(self, mid, sender, recipient, item, *, copies):
         proof = _evidence(item, message_id=mid, sender=sender, recipient=recipient)
         timestamp = item.evidence['internaldate']
         known = self.db.execute('''
@@ -201,8 +249,7 @@ class _Review:
         require(known and (known['sender'], known['recipient']) == (sender, recipient),
                 'Sent lacks an exact known sender and recipient')
         if not known['historical']:
-            require(known['payload_sha256'] == item.evidence['raw_sha256']
-                    and known['attempt'] and not known['historical_attempt'] and known['approval']
+            require(known['attempt'] and not known['historical_attempt'] and known['approval']
                     and (known['recipient'], known['business']) == (known['attempt_recipient'], known['attempt_business'])
                     and known['campaign'] == known['attempt_campaign'] == known['launch_campaign']
                     and known['step'] == known['attempt_step'] == known['launch_step']
@@ -210,8 +257,21 @@ class _Review:
                     and known['issued_at'] <= known['created_at'] == known['started_at']
                     <= known['consumed_at'] < known['expires_at'] and known['consumed_at'] <= timestamp,
                     'Sent conflicts with reserved bytes, identity, authorization or consumed reservation')
+            if self.synthetic:
+                require(known['payload_sha256'] == item.evidence['raw_sha256'],
+                        'Sent conflicts with reserved bytes, identity, authorization or consumed reservation')
+            else:
+                matches = []
+                for copy_sender, copy_recipient, copy in copies:
+                    require((copy_sender, copy_recipient) == (sender, recipient), 'Conflicting Sent copy identity')
+                    representation = correlate(copy.raw, known['payload_sha256'], sender)
+                    matches.append(dict(observation=copy.key, raw_sha256=copy.evidence['raw_sha256'],
+                                        representation=representation))
+                proof = _evidence(item, message_id=mid, sender=sender, recipient=recipient,
+                                  submitted_sha256=known['payload_sha256'], matching_copies=matches)
         else:
-            require(mid in self.accepted and known['subject'] and known['body_sha256']
+            require(len({copy.evidence['raw_sha256'] for _, _, copy in copies}) == 1
+                    and mid in self.accepted and known['subject'] and known['body_sha256']
                     and str(header(parse_mail(item.raw), 'Subject')) == known['subject']
                     and known['body_sha256'] == digest(item.raw.partition(b'\r\n\r\n')[2]),
                     'Historical Sent copy lacks exact confirmed body and subject evidence')
@@ -228,7 +288,7 @@ class _Review:
 
     def inbound(self, item, mail):
         if _is_dsn(mail):
-            mid, identity, action, status = _dsn_effect(mail, self.accepted, self.sent_proofs)
+            mid, identity, action, status = _dsn_effect(mail, self.accepted, self.sent_proofs, synthetic=self.synthetic)
             recipient = identity['recipient']
             proof = _evidence(item, original_message_id=mid, recipient=recipient, action=action, status=status,
                               sent_source=self.sent_proofs[mid], accepted_source=identity['acceptance_evidence'])
@@ -241,7 +301,7 @@ class _Review:
         elif mail.get('In-Reply-To') or mail.get('References'):
             mid = message_id(mail, 'In-Reply-To')
             identity = self.accepted.get(mid)
-            sender = address_header(mail, 'From')
+            sender = address_header(mail, 'From', synthetic=self.synthetic)
             require(identity and mid not in self.conflicts and sender == identity['recipient'],
                     'Reply lacks an exact accepted message and sender')
             body = mail.get_body(preferencelist=('plain', 'html'))
@@ -261,7 +321,11 @@ class _Review:
 
 def _plan(db, manifest, captured, deadline):
     account, coverage, observations = _mailbox(manifest, deadline)
-    plan = _Review(db, account)
+    synthetic = manifest['format'] != TCP_CAPTURE
+    if not synthetic:
+        require(next(_changed_folders(manifest, _previous_folders(db, account)), None) is None,
+                'Complete coverage conflicts with prior mailbox identity or UID epoch')
+    plan = _Review(db, account, synthetic=synthetic)
     sent = defaultdict(list)
     inbound = defaultdict(list)
     stable = True
@@ -283,12 +347,12 @@ def _plan(db, manifest, captured, deadline):
             mail = parse_mail(item.raw)
             if not outbound:
                 try:
-                    outbound = address_header(mail, 'From') == account
+                    outbound = address_header(mail, 'From', synthetic=synthetic) == account
                 except ValueError:
                     # A malformed apparent reply or DSN is handled by its stricter correlation below.
                     pass
             if outbound:
-                mid, sender, recipient = _sent_identity(mail, account)
+                mid, sender, recipient = _sent_identity(mail, account, synthetic=synthetic)
                 sent[mid].append((sender, recipient, item))
             else:
                 mid = message_id(mail, optional=True)
@@ -312,9 +376,9 @@ def _plan(db, manifest, captured, deadline):
             try:
                 sent_copies = [entry for entry in candidates if entry[2].role == 'sent']
                 require(len(sent_copies) == 1 and mid not in plan.conflicts
-                        and len({item.evidence['raw_sha256'] for _, _, item in candidates}) == 1,
+                        and (not synthetic or len({item.evidence['raw_sha256'] for _, _, item in candidates}) == 1),
                         'Conflicting Sent Message-ID evidence or Sent copy unavailable')
-                plan.sent(mid, *sent_copies[0])
+                plan.sent(mid, *sent_copies[0], copies=candidates)
             except Denied as exc:
                 plan.conflicts.add(mid)
                 for _, _, item in candidates:

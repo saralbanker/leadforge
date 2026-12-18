@@ -224,7 +224,15 @@ class OperationalStore:
                     and reviewed["inspection"]["base_revision"] == revision - 2
                     and canonical_json(reviewed["effects"]) == canonical_json({**effects, "observations": observations}),
                     "Apply effects differ from the approved proposal")
-            evidence["account"] = reviewed["inspection"]["mailbox"]["account"]
+            mailbox = reviewed["inspection"]["mailbox"]
+            evidence["account"] = mailbox["account"]
+            if mailbox["format"] == "leadforge-imap-capture-v2":
+                evidence["mailbox_format"] = mailbox["format"]
+                evidence["mailbox_hostname"] = mailbox["tls_hostname"]
+                evidence["mailbox_folders"] = {
+                    role: {key: folder[key] for key in ("id", "uidvalidity", "uidnext")}
+                    for role, folder in mailbox["folders"].items() if coverage[role]
+                }
         with self._write("RECONCILIATION_APPLIED", {"scan": scan, **effects}) as (db, ctl, now, rev):
             row = db.execute("SELECT * FROM reconciliations WHERE id=?", (scan,)).fetchone()
             require(row and row["status"] == "scanning" and row["start_revision"] == revision
@@ -309,15 +317,19 @@ class OperationalStore:
         db.execute("INSERT INTO acceptances VALUES (?,?,?)", (mid, accepted_at, proof))
 
     @staticmethod
-    def _reconciliation(db, ctl, now, age, *, sender, require_reviewed=False):
+    def _reconciliation(db, ctl, now, age, *, sender, require_reviewed=False, mailbox_format=None):
         row = db.execute("SELECT * FROM reconciliations WHERE id=?", (ctl["current_reconciliation"],)).fetchone()
         require(row and row["status"] == "clean" and 0 <= now - row["completed_at"] <= age,
                 "Reconciliation missing, blocked or stale")
         reviewed = row["id"].startswith("phase2-")
-        require(not require_reviewed or reviewed, "Dispatch requires an approved Phase 2 reconciliation")
+        require(reviewed or not (require_reviewed or mailbox_format), "Dispatch requires an approved Phase 2 reconciliation")
         if reviewed:
-            require(json.loads(row["evidence"])["account"] == sender,
+            evidence = json.loads(row["evidence"])
+            require(evidence["account"] == sender,
                     "Reconciliation mailbox differs from the authorized sender")
+            require(mailbox_format is None
+                    or evidence.get("mailbox_format", "leadforge-imap-capture-v1") == mailbox_format,
+                    "Reconciliation transport differs from the dispatch profile")
         return row
 
     def authorize(self, launch: Launch):
@@ -361,7 +373,8 @@ class OperationalStore:
                 (business, recipient, recipient.rsplit("@", 1)[1], f"operational_events:{rev}"),
             )
 
-    def _gate(self, db, ctl, now, launch_id, message, *, own=None, armed=False, require_reviewed=False):
+    def _gate(self, db, ctl, now, launch_id, message, *, own=None, armed=False, require_reviewed=False,
+              mailbox_format=None):
         require(ctl["mode"] == "sandbox" and not ctl["stopped"], "STOP or candidate hold is active")
         most_recent = db.execute("SELECT MAX(ts) FROM operational_events").fetchone()[0]
         require(most_recent is None or now >= most_recent, "Clock moved backwards")
@@ -377,7 +390,7 @@ class OperationalStore:
         require(latest_launch["id"] == launch_id, "Launch superseded")
         policy = db.execute("SELECT * FROM campaigns WHERE id=?", (campaign,)).fetchone()
         rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"], sender=policy["sender"],
-                                   require_reviewed=require_reviewed)
+                                   require_reviewed=require_reviewed, mailbox_format=mailbox_format)
         require(rec["id"] == launch["reconciliation"], "Reconciliation changed since launch approval")
         local = datetime.fromtimestamp(now, IST)
         minute = local.hour * 60 + local.minute
@@ -461,14 +474,15 @@ class OperationalStore:
         require(armed or last is None or now - last >= max(ctl["pacing_seconds"], ctl["last_pacing_seconds"], policy["pacing_seconds"]),
                 "Persistent pacing interval")
 
-    def reserve(self, launch_id, message: Message, *, require_reviewed=False):
+    def reserve(self, launch_id, message: Message, *, require_reviewed=False, mailbox_format=None):
         require(MESSAGE_ID.fullmatch(message.id) and HEX.fullmatch(message.payload_sha256)
                 and HEX.fullmatch(message.body_sha256) and message.subject.strip()
                 and "\r" not in message.subject and "\n" not in message.subject,
                 "Message identity, subject and payload digests required")
         attempt = uuid4().hex
         with self._write("ATTEMPT_RESERVED", {"attempt": attempt, "launch": launch_id}) as (db, ctl, now, _):
-            launch = self._gate(db, ctl, now, launch_id, message, require_reviewed=require_reviewed)
+            launch = self._gate(db, ctl, now, launch_id, message, require_reviewed=require_reviewed,
+                                mailbox_format=mailbox_format)
             campaign, step = launch["campaign"], launch["step"]
             db.execute(
                 "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",

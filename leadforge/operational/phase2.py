@@ -1,4 +1,4 @@
-"""Offline inspected reconciliation and synthetic dispatch against an existing SQLite sandbox."""
+"""Offline inspected reconciliation and fenced dispatch against an existing SQLite sandbox."""
 
 import argparse
 from dataclasses import asdict
@@ -7,6 +7,7 @@ import time
 
 from . import reconcile
 from .dispatch import dispatch
+from .provider import Provider
 from .store import Message, OperationalStore, canonical_json
 from .synthetic import MAX_PAYLOAD, decode, digest, read_fixture, write_artifact
 
@@ -16,9 +17,10 @@ def main(argv=None):
     parser.add_argument("--db", required=True, help="existing SQLite sandbox")
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", aliases=["dry-run"])
-    inspect.add_argument("--account", required=True, help="synthetic .test mailbox address")
-    inspect.add_argument("--fixture-socket", required=True)
-    inspect.add_argument("--fixture-ca", required=True)
+    inspect.add_argument("--account", help="synthetic .test mailbox address")
+    inspect.add_argument("--fixture-socket")
+    inspect.add_argument("--fixture-ca")
+    inspect.add_argument("--provider-config", help="restricted loopback IMAP profile")
     inspect.add_argument("--output")
     review = commands.add_parser("review")
     review.add_argument("--inspection", required=True)
@@ -36,16 +38,18 @@ def main(argv=None):
     send.add_argument("--launch", required=True)
     send.add_argument("--message", required=True, help="approved Message identity as JSON")
     send.add_argument("--payload", required=True, help="exact CRLF-serialized RFC message")
-    send.add_argument("--fixture-socket", required=True)
-    send.add_argument("--fixture-ca", required=True)
+    send.add_argument("--fixture-socket")
+    send.add_argument("--fixture-ca")
+    send.add_argument("--provider-config", help="restricted loopback SMTP profile")
     args = parser.parse_args(argv)
     store = OperationalStore(args.db)
     deadline = time.monotonic() + reconcile.SCAN_TIMEOUT
 
     try:
         if args.command in {"inspect", "dry-run"}:
+            provider = Provider.load(args.provider_config, protocol="imap") if args.provider_config else None
             artifact = reconcile.inspect(store, account=args.account, fixture_socket=args.fixture_socket,
-                                         fixture_ca=args.fixture_ca)
+                                         fixture_ca=args.fixture_ca, provider=provider)
             if args.output:
                 write_artifact(args.output, artifact)
             inspected = decode(artifact)
@@ -73,10 +77,11 @@ def main(argv=None):
             else:
                 result = {"status": reconcile.apply(store, raw, approval=args.approval, **binding)}
         else:
+            provider = Provider.load(args.provider_config, protocol="smtp") if args.provider_config else None
             identity = Message(**decode(read_fixture(args.message, limit=MAX_PAYLOAD, deadline=deadline)))
             payload = read_fixture(args.payload, limit=MAX_PAYLOAD, deadline=deadline)
             result = asdict(dispatch(store, args.launch, identity, payload, fixture_socket=args.fixture_socket,
-                                     fixture_ca=args.fixture_ca))
+                                     fixture_ca=args.fixture_ca, provider=provider))
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as error:
         parser.exit(2, f"{error}\n")
     print(canonical_json(result))
