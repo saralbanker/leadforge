@@ -4,11 +4,11 @@ from base64 import b64decode
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import date
 import re
 import time
 
 from scripts import e1_reply_classifier as classifier
-from scripts.e1_lib import dsn_original_messages
 
 from . import imap, store as persistence
 from .database import connect, require_schema
@@ -57,6 +57,7 @@ def _mailbox(manifest, deadline):
     folders = manifest['folders']
     require(isinstance(folders, dict) and folders.keys() == imap.FOLDERS.keys(), 'Missing or unknown folder role')
     if production_shape:
+        account_address(manifest.get('login', account))
         folder_names({role: folder['id'] for role, folder in folders.items()})
         require(isinstance(manifest['tls_hostname'], str) and DOMAIN.fullmatch(manifest['tls_hostname']),
                 'Missing verified TLS hostname')
@@ -102,23 +103,25 @@ def _previous_folders(db, account):
     for role in imap.FOLDERS:
         row = db.execute("""
             SELECT json_extract(evidence, '$.mailbox_hostname') AS hostname,
+                   COALESCE(json_extract(evidence, '$.mailbox_login'), ?) AS login,
                    json_extract(evidence, ?) AS folder
             FROM reconciliations WHERE status IN ('clean','blocked') AND id LIKE 'phase2-%'
               AND json_extract(evidence, '$.account') = ?
               AND json_extract(evidence, '$.mailbox_format') = ?
               AND json_extract(evidence, ?) = 1
             ORDER BY start_revision DESC LIMIT 1
-        """, (f'$.mailbox_folders.{role}', account, TCP_CAPTURE, f'$.coverage.{role}')).fetchone()
+        """, (account, f'$.mailbox_folders.{role}', account, TCP_CAPTURE, f'$.coverage.{role}')).fetchone()
         if row:
-            previous[role] = (row['hostname'], decode(row['folder'].encode()))
+            previous[role] = (row['hostname'], row['login'], decode(row['folder'].encode()))
     return previous
 
 
 def _changed_folders(manifest, previous):
     """Compare with the last applied complete capture in each role for this account."""
-    for role, (hostname, prior) in previous.items():
+    for role, (hostname, login, prior) in previous.items():
         current = manifest['folders'][role]
         if current['complete'] and (manifest['tls_hostname'] != hostname or current['id'] != prior['id']
+                                     or manifest.get('login', manifest['account']) != login
                                      or current['uidvalidity'] != prior['uidvalidity']
                                      or current['uidnext'] < prior['uidnext']):
             yield role
@@ -147,6 +150,22 @@ def inspect(store, *, fixture_socket=None, fixture_ca=None, account=None, provid
                        captured_at=captured, mailbox=capture, coverage=coverage))
 
 
+def inspect_history(store, *, provider, since, before, authorization):
+    """Gather date-scoped evidence for manual review while a scratch database is stopped."""
+    require(type(provider) is Provider and provider.protocol == 'imap', 'IMAP provider required')
+    control = store.status()
+    require(control['mode'] == 'sandbox' and control['stopped'], 'Stopped scratch database required')
+    require(isinstance(authorization, str) and 0 < len(authorization.strip()) <= 1024,
+            'Explicit read-only inspection authorization reference required')
+    start, end = date.fromisoformat(since), date.fromisoformat(before)
+    require(0 < (end - start).days <= 31, 'Historical inspection requires a date window of up to 31 days')
+    deadline = time.monotonic() + provider.deadlines.total
+    capture = imap.scan(store, account=provider.account, provider=provider, deadline=deadline,
+                        date_window=(start, end))
+    capture.update(authorization=authorization, captured_at=persistence._now())
+    return encode(capture)
+
+
 def _evidence(observation, **facts):
     return canonical_json(dict(observation=observation.key, role=observation.role, **observation.evidence, **facts))
 
@@ -170,7 +189,7 @@ def _is_dsn(mail):
 
 
 def _dsn_original(parts):
-    originals = list(dsn_original_messages(parts, parse_mail))
+    originals = list(classifier.dsn_original_messages(parts, parse_mail))
     require(len(originals) == 1 and not originals[0].defects, 'DSN must contain one exact original header block')
     return originals[0]
 

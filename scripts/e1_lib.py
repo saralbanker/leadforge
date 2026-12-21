@@ -30,6 +30,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+if __package__:
+    from .e1_reply_classifier import dsn_original_messages
+else:
+    from e1_reply_classifier import dsn_original_messages
+
 APP_ROOT = Path(os.environ.get("LEADFORGE_APP_ROOT", Path(__file__).resolve().parent.parent))
 
 SENDS_COLS = [
@@ -1172,16 +1177,6 @@ def text_body(msg: Message) -> str:
                 return ""
             return payload.decode(part.get_content_charset() or "utf-8", errors="replace")
     return ""
-
-
-def dsn_original_messages(parts, parse_headers):
-    for part in parts:
-        if part.get_content_type() == "text/rfc822-headers":
-            yield parse_headers(part.get_payload(decode=True) or b"")
-        elif part.get_content_type() == "message/rfc822":
-            payload = part.get_payload()
-            if isinstance(payload, list):
-                yield from (message for message in payload if isinstance(message, Message))
 
 
 def parse_dsn(msg: Message):

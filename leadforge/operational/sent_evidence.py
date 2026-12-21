@@ -6,7 +6,8 @@ from .store import Denied
 from .synthetic import digest
 
 TRACE_HEADER = re.compile(
-    rb'(Received|Return-Path|DKIM-Signature|Authentication-Results|'
+    rb'(Received|Return-Path|DKIM-Signature|Authentication-Results|X-Received|'
+    rb'X-Google-(?:DKIM-Signature|Smtp-Source)|X-Gm-Message-State|'
     rb'ARC-(?:Seal|Message-Signature|Authentication-Results)):([\t -~]*)',
     re.IGNORECASE,
 )

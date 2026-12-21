@@ -21,6 +21,7 @@ decline under a '>'-quoted original. The verdict never carries message text; `re
 import re
 import unicodedata
 from dataclasses import dataclass
+from email.message import Message
 from html.parser import HTMLParser
 
 UNSUBSCRIBE = "UNSUBSCRIBE"
@@ -38,6 +39,16 @@ class Verdict:
     category: str
     rule_id: str
     reason: str
+
+
+def dsn_original_messages(parts, parse_headers):
+    for part in parts:
+        if part.get_content_type() == "text/rfc822-headers":
+            yield parse_headers(part.get_payload(decode=True) or b"")
+        elif part.get_content_type() == "message/rfc822":
+            payload = part.get_payload()
+            if isinstance(payload, list):
+                yield from (message for message in payload if isinstance(message, Message))
 
 
 # --- text preparation -----------------------------------------------------------------------

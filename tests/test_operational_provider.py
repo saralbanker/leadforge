@@ -103,14 +103,15 @@ def message(body="Offline evidence\n.dot-stuffed body", *, sequence=1):
 
 
 def smtp_session(wire, *, greeting=True, hook=lambda stage, wire: None, final=b"250 2.0.0 queued\r\n",
-                 auth_ok=True):
+                 auth_ok=True, oauth_login=None):
     if greeting:
         wire.sendall(b"220-mx.leadforge.test ESMTP\r\n220 Service ready\r\n")
     with wire.makefile("rb") as reader:
         transcript = []
+        mechanism = b"AUTH XOAUTH2 " if oauth_login else b"AUTH PLAIN "
         for stage, response in (
-            (b"EHLO", b"250-mx.leadforge.test\r\n250-SIZE 10485760\r\n250 AUTH PLAIN LOGIN\r\n"),
-            (b"AUTH PLAIN ", b"235 2.7.0 authenticated\r\n" if auth_ok else b"535 " + SECRET + b"\r\n"),
+            (b"EHLO", b"250-mx.leadforge.test\r\n250-SIZE 10485760\r\n250 AUTH PLAIN LOGIN XOAUTH2\r\n"),
+            (mechanism, b"235 2.7.0 authenticated\r\n" if auth_ok else b"535 " + SECRET + b"\r\n"),
             (b"MAIL FROM:", b"250\r\n"),
             (b"RCPT TO:", b"251 2.1.5 will forward\r\n"),
             (b"DATA", b"354 End data with <CR><LF>.<CR><LF>\r\n"),
@@ -120,11 +121,15 @@ def smtp_session(wire, *, greeting=True, hook=lambda stage, wire: None, final=b"
                 return transcript, b""
             assert line.startswith(stage)
             transcript.append(stage)
-            if stage == b"AUTH PLAIN ":
-                assert b64decode(line.split()[2]) == b"\0" + ACCOUNT.encode() + b"\0" + SECRET
+            if stage == mechanism:
+                expected = (b"user=" + oauth_login.encode() + b"\x01auth=Bearer " + SECRET + b"\x01\x01"
+                            if oauth_login else b"\0" + ACCOUNT.encode() + b"\0" + SECRET)
+                assert b64decode(line.split()[2]) == expected
+            elif stage == b"MAIL FROM:":
+                assert line == b"MAIL FROM:<" + ACCOUNT.encode() + b">\r\n"
             hook(stage, wire)
             wire.sendall(response)
-            if stage == b"AUTH PLAIN " and not auth_ok:
+            if stage == mechanism and not auth_ok:
                 return transcript, b""
         lines = []
         for line in iter(lambda: line_or_eof(reader), b""):
@@ -152,7 +157,7 @@ def starttls_session(connection, context, *, offer=True):
         return smtp_session(wire, greeting=False)
 
 
-def imap_session(wire, *, messages=None, validity=77, failure=None, pause=0):
+def imap_session(wire, *, messages=None, validity=77, failure=None, pause=0, oauth_login=None, date_filter=None):
     wire.sendall(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n")
     messages = messages or {}
     transcript = []
@@ -166,7 +171,12 @@ def imap_session(wire, *, messages=None, validity=77, failure=None, pause=0):
                 time.sleep(pause)
             status = b"OK done"
             untagged = b""
-            if command.startswith(b"LOGIN "):
+            if command == b"AUTHENTICATE XOAUTH2":
+                assert oauth_login
+                wire.sendall(b"+ \r\n")
+                assert b64decode(reader.readline().strip()) == (
+                    b"user=" + oauth_login.encode() + b"\x01auth=Bearer " + SECRET + b"\x01\x01")
+            elif command.startswith(b"LOGIN "):
                 quoted = b'"fake offline \\"credential\\" \\\\ only"'
                 assert command == b'LOGIN "' + ACCOUNT.encode() + b'" ' + quoted
                 if failure == "auth":
@@ -190,8 +200,9 @@ def imap_session(wire, *, messages=None, validity=77, failure=None, pause=0):
                     untagged = (f"* {count} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {epoch}] cached\r\n"
                                 f"* OK [UIDNEXT {uidnext}] next\r\n").encode()
                     status = b"OK [READ-ONLY] mailbox selected"
-            elif match := re.fullmatch(rb"UID SEARCH UID ([0-9]+):([0-9]+)", command):
-                lo, hi = map(int, match.groups())
+            elif match := re.fullmatch(rb"UID SEARCH UID ([0-9]+):([0-9]+)(.*)", command):
+                lo, hi = map(int, match.groups()[:2])
+                assert match[3] == (date_filter or b"")
                 uids = [str(uid).encode() for uid in messages.get(selected, {}) if lo <= uid <= hi]
                 if failure == "search-omission":
                     uids = []
@@ -572,4 +583,73 @@ def test_tcp_tls_handshake_has_connect_deadline(ready, loopback):
         assert rows(ready.path, "SELECT consumed_at FROM reservations") == [(None,)]
     finally:
         release.set()
+    server.result(timeout=4)
+
+
+def test_oauth_alias_binding_and_gmail_trace(ready, loopback):
+    login = "primary@sender.example"
+    profile, server = loopback("imap", lambda wire: imap_session(wire, oauth_login=login),
+                               login=login, auth="xoauth2")
+    raw = reconcile.inspect(ready, provider=profile)
+    assert server.result(timeout=4)[0] == b"AUTHENTICATE XOAUTH2"
+    assert not any(decode(raw)["coverage"].values())  # A different login is a different mailbox history.
+
+    # Bind a fresh mailbox record for the alias and its distinct authenticated account.
+    alias_store = OperationalStore.create_sandbox(ready.path.with_name("alias.db"), daily_cap=3, pacing_seconds=2)
+    alias_store.register_campaign(Campaign("pilot", ACCOUNT, DIGEST, 3, 3, 0, 1440, 127, 2, 3600),
+                                  steps=[(1, DIGEST, 0)], members=[("business", RECIPIENT)])
+    profile, server = loopback("imap", lambda wire: imap_session(wire, oauth_login=login),
+                               login=login, auth="xoauth2")
+    raw = reconcile.inspect(alias_store, provider=profile)
+    server.result(timeout=4)
+    reviewed = reconcile.review(alias_store, raw)
+    assert apply(alias_store, reviewed, approval(alias_store, reviewed)) == "clean"
+    alias_store.set_stop(False, decision="synthetic alias")
+    alias_store.authorize(launch())
+    smtp, server = loopback("smtp", lambda wire: smtp_session(wire, oauth_login=login, final=b""),
+                            login=login, auth="xoauth2")
+    approved, raw = message()
+    with pytest.raises(Denied, match="Reconciliation login differs"):
+        dispatch.dispatch(alias_store, "launch", approved, raw, provider=replace(smtp, login=None))
+    assert dispatch.dispatch(alias_store, "launch", approved, raw, provider=smtp).state == "ambiguous"
+    assert server.result(timeout=4)[1] == raw
+    trace = b"X-Google-Smtp-Source: provider evidence\r\nX-Gm-Message-State: provider state\r\n"
+    profile, server = loopback("imap", lambda wire: imap_session(wire, oauth_login=login, messages={
+        FOLDERS["sent"]: {1: (int(time.time()), trace + raw)}
+    }), login=login, auth="xoauth2")
+    captured = reconcile.inspect(alias_store, provider=profile)
+    server.result(timeout=4)
+    review = reconcile.review(alias_store, captured)
+    assert apply(alias_store, review, approval(alias_store, review)) == "clean"
+    assert rows(alias_store.path, "SELECT state FROM attempts") == [("accepted",)]
+
+
+def test_historical_read_only_capture_is_ineligible_for_dispatch(ready, loopback, tmp_path):
+    ready.set_stop(True, decision="historical fixture")
+    before = ready.status()
+    profile, server = loopback("imap", lambda wire: imap_session(
+        wire, messages={FOLDERS["sent"]: {9: (1793400000, message()[1])}},
+        date_filter=b" SINCE 26-Oct-2026 BEFORE 1-Nov-2026"))
+    output = tmp_path / "history.json"
+    assert main(["--db", str(ready.path), "inspect-history", "--provider-config",
+                 str(profile_file(profile, tmp_path / "profile.json")), "--authorization", "fixture authorization",
+                 "--since", "2026-10-26", "--before", "2026-11-01", "--output", str(output)]) == 0
+    commands = server.result(timeout=4)
+    assert b"UID SEARCH UID 1:9 SINCE 26-Oct-2026 BEFORE 1-Nov-2026" in commands
+    assert b"UID FETCH 9 (UID INTERNALDATE BODY.PEEK[])" in commands
+    assert all(cmd.split()[0] in {b"LOGIN", b"EXAMINE", b"UID", b"LOGOUT"} for cmd in commands)
+    with pytest.raises(Denied, match="Invalid inspection artifact"):
+        reconcile.review(ready, output.read_bytes())
+    assert ready.status() == before
+
+
+def test_gmail_profiles_pin_tls_and_keep_dispatch_on_hold(ready, loopback):
+    profile, server = loopback("smtp", smtp_session)
+    gmail = replace(profile, address="8.8.8.8", hostname="smtp.gmail.com", port=465, auth="xoauth2", ca_file=None)
+    with pytest.raises(Denied, match="Live provider connectivity is disabled"):
+        dispatch.dispatch(ready, "launch", *message(), provider=gmail)
+    with pytest.raises(Denied, match="Live provider connectivity is disabled"):
+        replace(gmail, tls="starttls")
+    assert rows(ready.path, "SELECT COUNT(*) FROM attempts") == [(0,)]
+    dispatch.dispatch(ready, "launch", *message(), provider=profile)
     server.result(timeout=4)

@@ -1,5 +1,6 @@
 """Restricted mail account profiles and deadline-bound TLS transport."""
 
+from base64 import b64encode
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 import os
@@ -15,6 +16,8 @@ from .validation import DOMAIN, email
 
 MAILBOX_ROLES = frozenset({"sent", "inbox", "spam", "all_mail", "trash"})
 PAYLOAD_TIMEOUT = 0.5
+GMAIL_ENDPOINTS = {"imap": ("imap.gmail.com", {(993, "implicit")}),
+                   "smtp": ("smtp.gmail.com", {(465, "implicit"), (587, "starttls")})}
 
 
 def account_address(value):
@@ -57,6 +60,8 @@ class Provider:
     deadlines: Deadlines = Deadlines()
     folders: tuple[tuple[str, str], ...] = ()
     uid_page_size: int = 512
+    login: str | None = None
+    auth: str = "password"
 
     def __post_init__(self):
         account_address(self.account)
@@ -69,8 +74,12 @@ class Provider:
             address = ip_address(self.address)
         except ValueError:
             raise Denied("A numeric loopback provider address is required") from None
-        require(address.is_loopback and getattr(address, "scope_id", None) is None,
-                "Live provider connectivity is disabled")
+        hostname, endpoints = GMAIL_ENDPOINTS[self.protocol]
+        require(getattr(address, "scope_id", None) is None and (address.is_loopback or (
+                address.is_global and self.hostname == hostname and (self.port, self.tls) in endpoints
+                and self.ca_file is None and self.auth == "xoauth2")), "Live provider connectivity is disabled")
+        account_address(self.login_account)
+        require(self.auth in {"password", "xoauth2"}, "Unsupported provider authentication")
         require(type(self.port) is int and 0 < self.port <= 65535 and type(self.deadlines) is Deadlines
                 and isinstance(self.secret_file, Path) and self.secret_file.is_absolute()
                 and (self.ca_file is None or isinstance(self.ca_file, Path) and self.ca_file.is_absolute()),
@@ -104,20 +113,32 @@ class Provider:
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
-                        and info.st_mode & 0o077 == 0 and info.st_size <= 1026, "Private provider secret required")
-                secret = stream.read(1027).removesuffix(b"\n").removesuffix(b"\r")
-                require(0 < len(secret) <= 1024 and secret.isascii()
+                        and info.st_mode & 0o077 == 0 and info.st_size <= 4098, "Private provider secret required")
+                secret = stream.read(4099).removesuffix(b"\n").removesuffix(b"\r")
+                require(0 < len(secret) <= 4096 and secret.isascii()
                         and all(32 <= byte <= 126 for byte in secret), "Invalid provider secret")
         except (OSError, ValueError):
             raise ProtocolError("Provider credential unavailable") from None
         check_deadline(deadline)
         return secret
 
+    @property
+    def login_account(self):
+        return self.account if self.login is None else self.login
+
+    @property
+    def loopback(self):
+        return ip_address(self.address).is_loopback
+
+    def oauth_response(self, deadline):
+        return b64encode(b"user=" + self.login_account.encode("ascii") + b"\x01auth=Bearer "
+                         + self.password(deadline) + b"\x01\x01")
+
 
 class TLSWire:
     """One protocol connection with a monotonic deadline across each I/O operation."""
 
-    def __init__(self, store, endpoint, ca_file, *, hostname, deadline, provider=None):
+    def __init__(self, store, endpoint, ca_file, *, hostname, deadline, provider=None, historical_inspection=False):
         self.provider = provider
         if provider is None:
             endpoint = Path(endpoint).absolute()
@@ -127,6 +148,8 @@ class TLSWire:
             self.hostname = hostname
             self.bounds = Deadlines()
         else:
+            require(provider.loopback or (historical_inspection and provider.protocol == "imap"
+                    and os.environ.get("LEADFORGE_STRICT_OFFLINE") != "1"), "Live provider connectivity is disabled")
             address = ip_address(provider.address)
             self.family = socket.AF_INET if address.version == 4 else socket.AF_INET6
             self.endpoint = (str(address), provider.port)

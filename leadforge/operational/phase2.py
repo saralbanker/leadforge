@@ -1,27 +1,69 @@
-"""Offline inspected reconciliation and fenced dispatch against an existing SQLite sandbox."""
+"""SQLite mail operations, reviewed first-touch scheduling and reconciliation."""
 
 import argparse
+import csv
 from dataclasses import asdict
 import sqlite3
 import time
 
-from . import reconcile
+from . import reconcile, scheduler
 from .dispatch import dispatch
 from .provider import Provider
 from .store import Message, OperationalStore, canonical_json
 from .synthetic import MAX_PAYLOAD, decode, digest, read_fixture, write_artifact
+from .validation import PERMANENT
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--db", required=True, help="existing SQLite sandbox")
     commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init-sandbox")
+    init.add_argument("--daily-cap", type=int, default=scheduler.DEFAULT_CAP)
+    commands.add_parser("status")
+    for command in ("stop", "resume"):
+        commands.add_parser(command).add_argument("--decision", required=True)
+    campaign = commands.add_parser("register-campaign")
+    campaign.add_argument("--campaign", required=True)
+    campaign.add_argument("--sender", required=True)
+    campaign.add_argument("--frozen-list", required=True)
+    campaign.add_argument("--template", required=True)
+    campaign.add_argument("--daily-cap", type=int, default=scheduler.DEFAULT_CAP)
+    prepare = commands.add_parser("prepare-batch")
+    prepare.add_argument("--draft-db", required=True)
+    prepare.add_argument("--draft-id", required=True, action="append")
+    prepare.add_argument("--campaign", required=True)
+    prepare.add_argument("--launch", required=True)
+    prepare.add_argument("--daily-cap", type=int, default=scheduler.DEFAULT_CAP)
+    prepare.add_argument("--output", required=True)
+    launch = commands.add_parser("authorize-batch")
+    launch.add_argument("--batch", required=True)
+    launch.add_argument("--digest", required=True)
+    launch.add_argument("--revision", required=True, type=int)
+    launch.add_argument("--decision", required=True)
+    tick = commands.add_parser("tick")
+    tick.add_argument("--provider-config", required=True)
+    suppress = commands.add_parser("suppress")
+    suppress.add_argument("--kind", required=True, choices=["email", "domain"])
+    suppress.add_argument("--value", required=True)
+    suppress.add_argument("--classification", required=True, choices=sorted(PERMANENT))
+    suppress.add_argument("--evidence", required=True)
+    prior = commands.add_parser("exclude-prior-contact")
+    prior.add_argument("--recipient", required=True)
+    prior.add_argument("--business")
+    prior.add_argument("--evidence", required=True)
     inspect = commands.add_parser("inspect", aliases=["dry-run"])
     inspect.add_argument("--account", help="synthetic .test mailbox address")
     inspect.add_argument("--fixture-socket")
     inspect.add_argument("--fixture-ca")
     inspect.add_argument("--provider-config", help="restricted loopback IMAP profile")
     inspect.add_argument("--output")
+    history = commands.add_parser("inspect-history")
+    history.add_argument("--provider-config", required=True)
+    history.add_argument("--authorization", required=True)
+    history.add_argument("--since", required=True)
+    history.add_argument("--before", required=True)
+    history.add_argument("--output", required=True)
     review = commands.add_parser("review")
     review.add_argument("--inspection", required=True)
     review.add_argument("--output", required=True)
@@ -46,7 +88,44 @@ def main(argv=None):
     deadline = time.monotonic() + reconcile.SCAN_TIMEOUT
 
     try:
-        if args.command in {"inspect", "dry-run"}:
+        if args.command == "init-sandbox":
+            result = scheduler.status(scheduler.create_sandbox(args.db, daily_cap=args.daily_cap))
+        elif args.command == "status":
+            result = scheduler.status(store)
+        elif args.command in {"stop", "resume"}:
+            store.set_stop(args.command == "stop", decision=args.decision)
+            result = scheduler.status(store)
+        elif args.command == "register-campaign":
+            result = scheduler.register_campaign(store, campaign_id=args.campaign, sender=args.sender,
+                                                 frozen_list=read_fixture(args.frozen_list, deadline=deadline),
+                                                 template=read_fixture(args.template, deadline=deadline),
+                                                 daily_cap=args.daily_cap)
+        elif args.command == "prepare-batch":
+            artifact = scheduler.prepare(store, draft_db=args.draft_db, draft_ids=args.draft_id,
+                                         campaign=args.campaign, launch=args.launch, daily_cap=args.daily_cap)
+            write_artifact(args.output, artifact)
+            result = {"reviewed_sha256": digest(artifact), "launch": args.launch}
+        elif args.command == "authorize-batch":
+            result = scheduler.authorize(store, read_fixture(args.batch, deadline=deadline),
+                                         reviewed_sha256=args.digest, expected_revision=args.revision,
+                                         decision=args.decision)
+        elif args.command == "tick":
+            result = scheduler.tick(store, Provider.load(args.provider_config, protocol="smtp"))
+        elif args.command == "suppress":
+            store.suppress(args.kind, args.value, args.classification, evidence=args.evidence)
+            result = scheduler.status(store)
+        elif args.command == "exclude-prior-contact":
+            store.exclude_prior_contact(args.recipient, evidence=args.evidence, business=args.business)
+            result = scheduler.status(store)
+        elif args.command == "inspect-history":
+            provider = Provider.load(args.provider_config, protocol="imap")
+            artifact = reconcile.inspect_history(store, provider=provider, since=args.since, before=args.before,
+                                                 authorization=args.authorization)
+            write_artifact(args.output, artifact)
+            result = {"inspection_sha256": digest(artifact), "coverage": {
+                role: folder["complete"] for role, folder in decode(artifact)["folders"].items()
+            }}
+        elif args.command in {"inspect", "dry-run"}:
             provider = Provider.load(args.provider_config, protocol="imap") if args.provider_config else None
             artifact = reconcile.inspect(store, account=args.account, fixture_socket=args.fixture_socket,
                                          fixture_ca=args.fixture_ca, provider=provider)
@@ -82,10 +161,13 @@ def main(argv=None):
             payload = read_fixture(args.payload, limit=MAX_PAYLOAD, deadline=deadline)
             result = asdict(dispatch(store, args.launch, identity, payload, fixture_socket=args.fixture_socket,
                                      fixture_ca=args.fixture_ca, provider=provider))
-    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as error:
+    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, csv.Error, AttributeError) as error:
         parser.exit(2, f"{error}\n")
     print(canonical_json(result))
-    return int(result.get("status", result.get("state")) in {"blocked", "rejected", "ambiguous"}
+    outcome = result.get("status", result.get("state"))
+    if args.command == "tick":
+        outcome = result["dispatch"]["state"] if result["dispatch"] else outcome["state"]
+    return int(outcome in {"blocked", "rejected", "ambiguous"}
                or not all(result.get("coverage", {}).values()))
 
 

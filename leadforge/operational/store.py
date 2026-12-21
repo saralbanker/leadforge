@@ -226,6 +226,7 @@ class OperationalStore:
                     "Apply effects differ from the approved proposal")
             mailbox = reviewed["inspection"]["mailbox"]
             evidence["account"] = mailbox["account"]
+            evidence["mailbox_login"] = mailbox.get("login", mailbox["account"])
             if mailbox["format"] == "leadforge-imap-capture-v2":
                 evidence["mailbox_format"] = mailbox["format"]
                 evidence["mailbox_hostname"] = mailbox["tls_hostname"]
@@ -317,7 +318,7 @@ class OperationalStore:
         db.execute("INSERT INTO acceptances VALUES (?,?,?)", (mid, accepted_at, proof))
 
     @staticmethod
-    def _reconciliation(db, ctl, now, age, *, sender, require_reviewed=False, mailbox_format=None):
+    def _reconciliation(db, ctl, now, age, *, sender, require_reviewed=False, mailbox_format=None, mailbox_login=None):
         row = db.execute("SELECT * FROM reconciliations WHERE id=?", (ctl["current_reconciliation"],)).fetchone()
         require(row and row["status"] == "clean" and 0 <= now - row["completed_at"] <= age,
                 "Reconciliation missing, blocked or stale")
@@ -327,25 +328,61 @@ class OperationalStore:
             evidence = json.loads(row["evidence"])
             require(evidence["account"] == sender,
                     "Reconciliation mailbox differs from the authorized sender")
+            require(mailbox_login is None or evidence.get("mailbox_login", sender) == mailbox_login,
+                    "Reconciliation login differs from the SMTP login")
             require(mailbox_format is None
                     or evidence.get("mailbox_format", "leadforge-imap-capture-v1") == mailbox_format,
                     "Reconciliation transport differs from the dispatch profile")
         return row
 
-    def authorize(self, launch: Launch):
+    def authorize(self, launch: Launch, *, reviewed_batch=None, expected_revision=None):
         require(all(s.strip() for s in (launch.id, launch.batch, launch.approval)), "Launch scope required")
-        with self._write("LAUNCH_AUTHORIZED", {"launch": asdict(launch)}) as (db, ctl, now, rev):
+        details = {"launch": asdict(launch)}
+        if reviewed_batch is not None:
+            details["reviewed_batch"] = reviewed_batch
+        with self._write("LAUNCH_AUTHORIZED", details) as (db, ctl, now, rev):
             require(ctl["mode"] == "sandbox" and not ctl["stopped"], "STOP or candidate hold is active")
+            require(expected_revision is None or expected_revision == ctl["revision"], "Stale launch review")
             require(now > ctl["invalidated_through"], "Launch must postdate invalidation")
             policy = db.execute("SELECT * FROM campaigns WHERE id=?", (launch.campaign,)).fetchone()
             require(policy, "Unknown frozen campaign")
-            rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"], sender=policy["sender"])
+            rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"], sender=policy["sender"],
+                                       require_reviewed=reviewed_batch is not None,
+                                       mailbox_format="leadforge-imap-capture-v2" if reviewed_batch is not None else None)
+            if reviewed_batch is not None:
+                self._check_reviewed_batch(db, ctl, now, launch, policy, reviewed_batch, expected_revision)
             db.execute(
                 "INSERT INTO launch_authorizations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (launch.id, launch.campaign, launch.step, launch.batch, launch.batch_cap,
                  launch.daily_cap, now, launch.expires_at, launch.start_minute, launch.end_minute,
                  ctl["launch_epoch"], rec["id"], launch.approval, rev),
             )
+
+    @staticmethod
+    def _check_reviewed_batch(db, ctl, now, launch, policy, batch, expected_revision):
+        local = datetime.fromtimestamp(now, IST)
+        close = local.replace(hour=17, minute=0, second=0, microsecond=0).timestamp()
+        require(type(expected_revision) is int and launch.step == 1 and local.weekday() < 5
+                and now < launch.expires_at <= close
+                and policy["start_minute"] == launch.start_minute == 600
+                and policy["end_minute"] == launch.end_minute == 1020 and policy["weekdays"] == 31
+                and 0 < launch.batch_cap == len(batch["messages"]) <= launch.daily_cap
+                <= min(30, ctl["daily_cap"], policy["t1_cap"])
+                and min(ctl["pacing_seconds"], policy["pacing_seconds"]) >= 120,
+                "Reviewed launch exceeds the first-touch schedule or limits")
+        scope = db.execute("SELECT template_sha256 FROM campaign_steps WHERE campaign=? AND step=1",
+                           (launch.campaign,)).fetchone()
+        for item in batch["messages"]:
+            message = Message(**item["identity"])
+            require(message.sender == policy["sender"] and message.template_sha256 == scope[0]
+                    and db.execute("SELECT 1 FROM campaign_members WHERE campaign=? AND business=? AND recipient=?",
+                                   (launch.campaign, message.business, message.recipient)).fetchone(),
+                    "Reviewed message outside frozen scope")
+            require(not db.execute("SELECT 1 FROM messages WHERE id=?", (message.id,)).fetchone(),
+                    "A reviewed Message-ID was already used")
+            OperationalStore._check_exclusions(db, message, launch.campaign, 1, None, now, 0)
+        require(not db.execute("SELECT 1 FROM attempts WHERE state='reserved' LIMIT 1").fetchone(),
+                "Unresolved reservation")
 
     @staticmethod
     def _suppress(db, kind, value, classification, proof, now):
@@ -360,21 +397,23 @@ class OperationalStore:
     def suppress(self, kind, value, classification, *, evidence):
         with self._write("PERMANENT_SUPPRESSION", {
             "kind": kind, "value": value, "classification": classification, "evidence": evidence,
-        }) as (db, _, now, _rev):
+        }) as (db, ctl, now, _rev):
+            require(ctl["mode"] == "sandbox", "Candidate is held inactive")
             self._suppress(db, kind, value, classification, evidence, now)
 
     def exclude_prior_contact(self, recipient, *, evidence, business=None):
         require(email(recipient) == recipient and evidence.strip(), "Prior contact evidence required")
         with self._write(
             "PRIOR_CONTACT", {"recipient": recipient, "business": business, "evidence": evidence},
-        ) as (db, _, _, rev):
+        ) as (db, ctl, _, rev):
+            require(ctl["mode"] == "sandbox", "Candidate is held inactive")
             db.execute(
                 "INSERT INTO prior_contacts(business_id,recipient,domain,source) VALUES (?,?,?,?)",
                 (business, recipient, recipient.rsplit("@", 1)[1], f"operational_events:{rev}"),
             )
 
     def _gate(self, db, ctl, now, launch_id, message, *, own=None, armed=False, require_reviewed=False,
-              mailbox_format=None):
+              mailbox_format=None, mailbox_login=None):
         require(ctl["mode"] == "sandbox" and not ctl["stopped"], "STOP or candidate hold is active")
         most_recent = db.execute("SELECT MAX(ts) FROM operational_events").fetchone()[0]
         require(most_recent is None or now >= most_recent, "Clock moved backwards")
@@ -388,9 +427,31 @@ class OperationalStore:
             (campaign, step),
         ).fetchone()
         require(latest_launch["id"] == launch_id, "Launch superseded")
+        event = db.execute("SELECT json_extract(details, '$.reviewed_batch.messages') FROM operational_events "
+                           "WHERE revision=?", (launch["revision"],)).fetchone()
+        if event[0] is not None:
+            batch = json.loads(event[0])
+            latest_batch = db.execute("""SELECT MAX(revision) FROM operational_events WHERE kind='LAUNCH_AUTHORIZED'
+                                         AND json_type(details, '$.reviewed_batch') IS NOT NULL""").fetchone()[0]
+            require(latest_batch == launch["revision"], "Reviewed launch superseded")
+            for item in batch:
+                if item["identity"] == asdict(message):
+                    break
+                prior = db.execute("""SELECT a.state FROM attempts a JOIN reservations r ON r.attempt_id=a.id
+                                      WHERE a.message_id=? AND r.launch_id=?""",
+                                   (item["identity"]["id"], launch_id)).fetchone()
+                require(prior and prior[0] == "accepted", "Earlier reviewed batch item is not accepted")
+            else:
+                raise Denied("Message differs from the reviewed launch batch")
+            require(not db.execute("SELECT 1 FROM attempts WHERE id IS NOT ? AND state='reserved' LIMIT 1",
+                                   (own,)).fetchone(), "Unresolved reservation")
+            require(mailbox_format in (None, "leadforge-imap-capture-v2"), "Reviewed batches require TCP SMTP")
+            require_reviewed = True
+            mailbox_format = "leadforge-imap-capture-v2"
         policy = db.execute("SELECT * FROM campaigns WHERE id=?", (campaign,)).fetchone()
         rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"], sender=policy["sender"],
-                                   require_reviewed=require_reviewed, mailbox_format=mailbox_format)
+                                   require_reviewed=require_reviewed, mailbox_format=mailbox_format,
+                                   mailbox_login=mailbox_login)
         require(rec["id"] == launch["reconciliation"], "Reconciliation changed since launch approval")
         local = datetime.fromtimestamp(now, IST)
         minute = local.hour * 60 + local.minute
@@ -474,7 +535,8 @@ class OperationalStore:
         require(armed or last is None or now - last >= max(ctl["pacing_seconds"], ctl["last_pacing_seconds"], policy["pacing_seconds"]),
                 "Persistent pacing interval")
 
-    def reserve(self, launch_id, message: Message, *, require_reviewed=False, mailbox_format=None):
+    def reserve(self, launch_id, message: Message, *, require_reviewed=False, mailbox_format=None,
+                mailbox_login=None):
         require(MESSAGE_ID.fullmatch(message.id) and HEX.fullmatch(message.payload_sha256)
                 and HEX.fullmatch(message.body_sha256) and message.subject.strip()
                 and "\r" not in message.subject and "\n" not in message.subject,
@@ -482,7 +544,9 @@ class OperationalStore:
         attempt = uuid4().hex
         with self._write("ATTEMPT_RESERVED", {"attempt": attempt, "launch": launch_id}) as (db, ctl, now, _):
             launch = self._gate(db, ctl, now, launch_id, message, require_reviewed=require_reviewed,
-                                mailbox_format=mailbox_format)
+                                mailbox_format=mailbox_format, mailbox_login=mailbox_login)
+            require(not db.execute("SELECT 1 FROM messages WHERE id=?", (message.id,)).fetchone(),
+                    "Message-ID already used")
             campaign, step = launch["campaign"], launch["step"]
             db.execute(
                 "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",

@@ -93,16 +93,26 @@ class _SMTP(TLSWire):
             self.command(b'STARTTLS', 'STARTTLS', {220}, deadline=deadline)
             self.start_tls(deadline)
             extensions = self.ehlo()
-        if not any(entry[0] == b'AUTH' and b'PLAIN' in entry[1:] for entry in extensions):
-            raise ProtocolError('SMTP server did not offer AUTH PLAIN over TLS')
+        mechanism = b'XOAUTH2' if self.provider.auth == 'xoauth2' else b'PLAIN'
+        if not any(entry[0] == b'AUTH' and mechanism in entry[1:] for entry in extensions):
+            raise ProtocolError(f'SMTP server did not offer AUTH {mechanism.decode()} over TLS')
         deadline = self.command_deadline()
-        credential = b64encode(b'\0' + self.provider.account.encode('ascii') + b'\0' + self.provider.password(deadline))
-        # PLAIN permits an empty AUTH command followed by the challenge response.
-        if len(credential) + len(b'AUTH PLAIN \r\n') > 512:
-            self.command(b'AUTH PLAIN', 'AUTH challenge', {334}, deadline=deadline)
-            self.command(credential, 'AUTH', {235}, deadline=deadline)
+        if mechanism == b'XOAUTH2':
+            credential = self.provider.oauth_response(deadline)
         else:
-            self.command(b'AUTH PLAIN ' + credential, 'AUTH', {235}, deadline=deadline)
+            credential = b64encode(b'\0' + self.provider.login_account.encode('ascii')
+                                   + b'\0' + self.provider.password(deadline))
+        command = b'AUTH ' + mechanism
+        if len(command) + len(credential) + 3 > 512:
+            self.command(command, 'AUTH challenge', {334}, deadline=deadline)
+            command = credential
+        else:
+            command += b' ' + credential
+        expected = {235, 334} if mechanism == b'XOAUTH2' else {235}
+        code, _ = self.command(command, 'AUTH', expected, deadline=deadline)
+        if code == 334:
+            self.command(b'', 'AUTH', {235}, deadline=deadline)
+            raise ProtocolError('Unexpected SMTP success after an OAuth error challenge')
 
 
 def dispatch(store, launch_id, approved: Message, payload: bytes, *, fixture_socket=None, fixture_ca=None, provider=None):
@@ -113,12 +123,14 @@ def dispatch(store, launch_id, approved: Message, payload: bytes, *, fixture_soc
             or (type(provider) is Provider and provider.protocol == 'smtp'
                 and fixture_socket is None and fixture_ca is None), 'Choose one SMTP transport')
     frame = _validated_wire_payload(approved, payload, synthetic=provider is None)
+    require(provider is None or provider.loopback, 'Live provider connectivity is disabled')
     require(provider is None or approved.sender == provider.account, 'SMTP account differs from approved sender')
     deadline = time.monotonic() + (SMTP_TIMEOUT if provider is None else provider.deadlines.total)
     wire = _SMTP(store, fixture_socket, fixture_ca, hostname='smtp.leadforge.test', deadline=deadline, provider=provider)
     attempt = store.reserve(launch_id, approved, require_reviewed=True,
                             mailbox_format='leadforge-imap-capture-v1' if provider is None
-                            else 'leadforge-imap-capture-v2')
+                            else 'leadforge-imap-capture-v2',
+                            mailbox_login=None if provider is None else provider.login_account)
     handoff = None
     payload_started = False
     try:
