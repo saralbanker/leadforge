@@ -7,6 +7,7 @@ import sqlite3
 import pytest
 
 from leadforge.operational import reconcile, scheduler, store as persistence
+from leadforge.operational.database import copy_snapshot
 from leadforge.operational.dispatch import dispatch
 from leadforge.operational.phase2 import main
 from leadforge.operational.store import Denied, Message, OperationalStore
@@ -72,7 +73,9 @@ def test_scheduler_cli_pacing_and_restart(scheduled, loopback, tmp_path):  # noq
     assert main(["--db", str(store.path), "tick", "--provider-config", str(config)]) == 0
     first, second = decode(output.read_bytes())["messages"]
     assert server.result(timeout=4)[1] == b64decode(first["payload_b64"])
-    restarted = OperationalStore(store.path)
+    restored_path = tmp_path / "restored-sandbox.db"
+    copy_snapshot(store.path, restored_path)
+    restarted = OperationalStore(restored_path)
     assert scheduler.tick(restarted, profile)["dispatch"] is None
     assert scheduler.status(restarted)["daily_used"] == 1
     assert scheduler.status(restarted)["next_eligible_at"] == clock[0] + 120
@@ -80,11 +83,12 @@ def test_scheduler_cli_pacing_and_restart(scheduled, loopback, tmp_path):  # noq
     profile, server = loopback("smtp", smtp_session)
     assert scheduler.tick(restarted, profile)["dispatch"]["state"] == "accepted"
     assert server.result(timeout=4)[1] == b64decode(second["payload_b64"])
-    complete = scheduler.status(store)
+    complete = scheduler.status(restarted)
     assert complete["state"] == "complete" and complete["batch"]["states"]["accepted"] == 2
     assert complete["production_enabled"] is False
     assert scheduler.tick(restarted, profile)["dispatch"] is None
-    assert rows(store.path, "SELECT COUNT(*) FROM reservations") == [(2,)]
+    assert rows(restarted.path, "SELECT COUNT(*) FROM reservations") == [(2,)]
+    assert rows(store.path, "SELECT COUNT(*) FROM reservations") == [(1,)]
 
 
 @pytest.mark.parametrize(("failure", "reason"), [
