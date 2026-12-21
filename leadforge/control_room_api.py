@@ -32,6 +32,7 @@ from leadforge.pipeline.discovery import (
     enrich_official_website,
     load_exclusions,
     run_discovery_pipeline,
+    run_official_site_pipeline,
 )
 from leadforge.pipeline.drafting import (
     ALLOWED_PLACEHOLDERS,
@@ -41,12 +42,42 @@ from leadforge.pipeline.drafting import (
     validate_draft,
     validate_template,
 )
+from leadforge.pipeline.responses import apply_response_event
 from leadforge.pipeline.workspace import WorkspaceStore, is_secret_setting_key
 
 
 class ProspectReviewRequest(BaseModel):
     review_status: str
     note: str = ""
+
+
+class ProspectEligibilityRequest(BaseModel):
+    eligibility_status: str
+    basis: str = ""
+    evidence: str = ""
+
+
+class ProspectProjectRequest(BaseModel):
+    project_status: Optional[str] = None
+    scope_note: Optional[str] = None
+    domain_hosting_agreed: Optional[bool] = None
+    testimonial_status: Optional[str] = None
+    case_study_status: Optional[str] = None
+    portfolio_approved: Optional[bool] = None
+
+
+class OfficialCandidatesRequest(BaseModel):
+    candidates: List[Dict[str, Any]]
+    enrich_websites: bool = True
+    check_mx: bool = False
+
+
+class ClassifyResponseRequest(BaseModel):
+    sender_email: str
+    subject: str = ""
+    body: str = ""
+    is_dsn: bool = False
+    evidence_ref: str = ""
 
 
 class ImportExistingRequest(BaseModel):
@@ -103,6 +134,7 @@ class PrepareBatchRequest(BaseModel):
     draft_ids: List[str]
     daily_cap: int = 5
     send_date: Optional[str] = None
+    require_eligible: bool = False
 
 
 class SuppressRequest(BaseModel):
@@ -337,6 +369,8 @@ def create_control_room_router(
         open_q = [q["id"] for q in op["quarantines"] if not q.get("resolution")]
         return {
             "production_enabled": False,
+            "campaign": ws.campaign_capacity_status(),
+            "founder_alerts": ws.list_founder_alerts(limit=10),
             "workspace": counts,
             "operational": {
                 "configured": op["configured"],
@@ -375,6 +409,9 @@ def create_control_room_router(
         email_category: str = Query(default=""),
         geo_status: str = Query(default=""),
         exclusion_status: str = Query(default=""),
+        eligibility_status: str = Query(default=""),
+        response_status: str = Query(default=""),
+        project_status: str = Query(default=""),
         limit: int = Query(default=200, ge=1, le=500),
     ) -> Dict[str, Any]:
         ws = _ws()
@@ -384,9 +421,12 @@ def create_control_room_router(
             email_category=email_category,
             geo_status=geo_status,
             exclusion_status=exclusion_status,
+            eligibility_status=eligibility_status,
+            response_status=response_status,
+            project_status=project_status,
             limit=limit,
         )
-        return {"items": items, "counts": ws.summary_counts()}
+        return {"items": items, "counts": ws.summary_counts(), "campaign": ws.campaign_capacity_status()}
 
     @router.get("/prospects/{prospect_id}")
     async def get_prospect(prospect_id: str) -> Dict[str, Any]:
@@ -407,6 +447,56 @@ def create_control_room_router(
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/prospects/{prospect_id}/eligibility")
+    async def update_prospect_eligibility(prospect_id: str, req: ProspectEligibilityRequest) -> Dict[str, Any]:
+        ws = _ws()
+        try:
+            updated = ws.set_prospect_eligibility(
+                prospect_id,
+                req.eligibility_status,
+                basis=req.basis,
+                evidence=req.evidence,
+            )
+            return {"prospect": updated, "authorizes_sending": False}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/prospects/{prospect_id}/project")
+    async def update_prospect_project(prospect_id: str, req: ProspectProjectRequest) -> Dict[str, Any]:
+        ws = _ws()
+        try:
+            updated = ws.set_prospect_project(
+                prospect_id,
+                project_status=req.project_status,
+                scope_note=req.scope_note,
+                domain_hosting_agreed=req.domain_hosting_agreed,
+                testimonial_status=req.testimonial_status,
+                case_study_status=req.case_study_status,
+                portfolio_approved=req.portfolio_approved,
+            )
+            return {"prospect": updated, "campaign": ws.campaign_capacity_status(), "authorizes_sending": False}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/prospects/qualify-official")
+    async def qualify_official_prospects(req: OfficialCandidatesRequest) -> Dict[str, Any]:
+        ws = _ws()
+        client = http_client_factory() if http_client_factory is not None else None
+        result = await run_official_site_pipeline(
+            ws,
+            req.candidates,
+            enrich_websites=req.enrich_websites,
+            check_mx=req.check_mx,
+            operational_db=_op_path(),
+            source_db=_src_path(),
+            http_client=client,
+        )
+        return {**result, "authorizes_sending": False}
 
     @router.post("/prospects/import-existing")
     async def import_existing(req: ImportExistingRequest) -> Dict[str, Any]:
@@ -683,6 +773,7 @@ def create_control_room_router(
     async def outreach_status() -> Dict[str, Any]:
         op = _read_operational_snapshot(_op_path())
         ws = _ws()
+        prospect_map = {p["business_id"]: p for p in ws.list_prospects(limit=500)}
         approved_drafts = [
             {
                 "id": d["id"],
@@ -690,12 +781,19 @@ def create_control_room_router(
                 "recipient_email": d["recipient_email"],
                 "subject": d["subject"],
                 "generation_mode": d["generation_mode"],
+                "eligibility_status": prospect_map.get(d["business_id"], {}).get("eligibility_status", "held_provider_policy"),
+                "eligibility_basis": prospect_map.get(d["business_id"], {}).get("eligibility_basis", ""),
                 "updated_at_utc": d["updated_at_utc"],
             }
             for d in ws.list_drafts(status="APPROVED")
             if d.get("sent_at") is None
         ]
-        return {**op, "production_enabled": False, "approved_drafts": approved_drafts}
+        return {
+            **op,
+            "production_enabled": False,
+            "campaign": ws.campaign_capacity_status(),
+            "approved_drafts": approved_drafts,
+        }
 
     @router.post("/outreach/prepare-batch")
     async def prepare_batch(req: PrepareBatchRequest) -> Dict[str, Any]:
@@ -703,6 +801,24 @@ def create_control_room_router(
         if not op_path or not op_path.exists():
             raise HTTPException(status_code=400, detail="Operational SQLite store is not configured")
         ws = _ws()
+        capacity = ws.campaign_capacity_status()
+        if capacity["intake_paused"]:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Campaign intake paused: {capacity['occupied_slots']}/{capacity['capacity_max']} free project slots filled.",
+            )
+        if req.require_eligible:
+            prospect_map = {p["business_id"]: p for p in ws.list_prospects(limit=500)}
+            for draft_id in req.draft_ids:
+                draft = ws.get_draft(draft_id)
+                if not draft:
+                    raise HTTPException(status_code=404, detail=f"Draft '{draft_id}' not found")
+                prospect = prospect_map.get(draft["business_id"], {})
+                if prospect.get("eligibility_status") not in {"eligible_permission", "eligible_self_test"} or not prospect.get("eligibility_evidence"):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Draft '{draft_id}' ({draft['recipient_email']}) is held under provider policy and lacks documented recipient permission.",
+                    )
         store = OperationalStore(op_path)
         launch_id = (req.launch or f"review-{uuid4().hex[:8]}").strip()
         try:
@@ -788,6 +904,8 @@ def create_control_room_router(
             "error": op["error"],
             "mode": (op["status"] or {}).get("mode"),
             "counts": op.get("counts"),
+            "campaign": ws.campaign_capacity_status(),
+            "founder_alerts": ws.list_founder_alerts(limit=20),
             "replies": replies,
             "bounces": bounces,
             "opt_outs": opt_outs,
@@ -800,6 +918,22 @@ def create_control_room_router(
             "draft_opportunities": ws.list_drafts(status="APPROVED", limit=50),
             "suppression_classifications": sorted(PERMANENT),
         }
+
+    @router.post("/inbox/classify-response")
+    async def classify_response(req: ClassifyResponseRequest) -> Dict[str, Any]:
+        ws = _ws()
+        op_path = _op_path()
+        op_store = OperationalStore(op_path) if op_path and op_path.exists() else None
+        result = apply_response_event(
+            ws,
+            sender_email=req.sender_email,
+            subject=req.subject,
+            body=req.body,
+            is_dsn=req.is_dsn,
+            operational_store=op_store,
+            evidence_ref=req.evidence_ref,
+        )
+        return result
 
     @router.post("/inbox/suppress")
     async def add_suppression(req: SuppressRequest) -> Dict[str, Any]:

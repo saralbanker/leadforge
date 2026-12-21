@@ -231,6 +231,7 @@ async def test_indiamart_discovery_blocks_and_qualification(tmp_path):
         res = await run_discovery_pipeline(
             ws, city="Ahmedabad", category="Industrial Boilers",
             enrich_websites=True, check_mx=False, source_db=src_db, http_client=client,
+            allow_indiamart=True,
         )
     assert src_db.read_bytes() == src_bytes_before  # read-only reuse preserved
     assert res["status"] == "ok"
@@ -264,6 +265,7 @@ async def test_indiamart_discovery_blocks_and_qualification(tmp_path):
         res2 = await run_discovery_pipeline(
             ws, city="Ahmedabad", category="Industrial Boilers",
             enrich_websites=False, source_db=src_db, http_client=client,
+            allow_indiamart=True,
         )
     assert res2["counts"]["staged"] == 0
     assert res2["counts"]["duplicate"] >= 2
@@ -481,6 +483,36 @@ def test_control_room_full_flow_and_held_candidate(tmp_path, loopback, monkeypat
         "city": "Ahmedabad", "category": "Industrial Boilers", "check_mx": False,
     })
     assert discovery.status_code == 200
+    assert discovery.json()["status"] == "source_restricted"
+    # Use permitted official-site qualification path instead of systematic IndiaMART scraping
+    qual = client.post("/api/control-room/prospects/qualify-official", json={
+        "candidates": [
+            {
+                "name": "Apex Boiler Works Pvt Ltd",
+                "city": "Ahmedabad",
+                "area": "Vatva GIDC, Ahmedabad 382445",
+                "category": "Industrial Steam Boilers",
+                "website_url": "https://apexboilers.example",
+            },
+            {
+                "name": "Mumbai Steel Co",
+                "city": "Mumbai",
+                "area": "Andheri, Mumbai 400053",
+                "category": "Steel Pipes",
+            },
+            {
+                "name": "Blocked Dye Chem",
+                "city": "Ahmedabad",
+                "area": "Vatva",
+                "category": "Chemicals",
+                "contact_email": "stop@blocked.example",
+            },
+        ],
+        "enrich_websites": True,
+        "check_mx": False,
+    })
+    assert qual.status_code == 200
+    assert qual.json()["status"] == "ok"
     prospects = client.get("/api/control-room/prospects?search=Apex").json()["items"]
     assert len(prospects) == 1
     pid = prospects[0]["id"]
@@ -521,7 +553,7 @@ def test_control_room_full_flow_and_held_candidate(tmp_path, loopback, monkeypat
     # Manual edit preserved & resets approval
     edited = client.put(
         f"/api/control-room/drafts/{draft['id']}",
-        json={"subject": "Quick website idea for Apex", "body": draft["body"].replace("10-minute", "5-minute")},
+        json={"subject": "Quick website idea for Apex", "body": draft["body"].replace("website redesign", "new website design")},
     )
     assert edited.status_code == 200
     assert edited.json()["draft"]["manual_edited"] is True

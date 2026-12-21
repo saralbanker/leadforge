@@ -27,55 +27,78 @@ SECRET_KEY_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-DEFAULT_OPT_OUT_TEXT = (
-    "If you would prefer not to receive future emails from us, reply with "
-    "'unsubscribe' and we will remove you immediately."
-)
+DEFAULT_OPT_OUT_TEXT = "If you'd prefer not to receive further emails, please let me know."
 
 DEFAULT_TEMPLATES: List[Dict[str, str]] = [
     {
         "id": "orvion-website-t1",
-        "name": "Orvion Website Design — First Touch",
-        "category": "website_design",
-        "subject_template": "Website idea for {{company_name}}",
+        "name": "OrvionTech Free Website Redesign — Portfolio Offer",
+        "category": "free_website_development",
+        "subject_template": "A thought about {{company_name}}'s website",
         "body_template": (
-            "Hi {{company_name}} team,\n\n"
-            "{{opening_line}}\n\n"
-            "I run Orvion, a small web design and development studio in Ahmedabad. "
-            "We build clear, fast websites for industrial manufacturers and SMEs so buyers "
-            "can quickly see your {{product_focus}} and reach your team.\n\n"
-            "Would you be open to a short 10-minute look at a few ideas this week?\n\n"
-            "Best,\n"
-            "{{sender_name}}, {{sender_company}}\n\n"
-            "---\n"
-            "{{sender_company}} | {{postal_address}}\n"
+            "Hi,\n\n"
+            "Your {{product_category}} reflects the engineering behind your business.\n\n"
+            "I'm building my portfolio at OrvionTech and would like to offer you a free website redesign, "
+            "with no payment or obligation.\n\n"
+            "Would you be interested?\n\n"
+            "Regards,\n"
+            "{{sender_name}}\n"
+            "{{sender_company}}\n"
+            "www.orviontech.xyz\n\n"
             "{{opt_out_line}}"
         ),
-        "description": "Short, evidence-grounded first-touch template for Ahmedabad manufacturers.",
+        "description": "Short, genuine free website redesign offer for portfolio building with no payment or testimonial obligation.",
     },
     {
         "id": "orvion-no-website-t1",
-        "name": "Orvion No-Website Intro — First Touch",
-        "category": "no_website",
-        "subject_template": "Simple website for {{company_name}}",
+        "name": "OrvionTech Free New Website — Portfolio Offer",
+        "category": "free_website_development_no_website",
+        "subject_template": "A thought about {{company_name}}'s website",
         "body_template": (
-            "Hi {{company_name}} team,\n\n"
-            "{{opening_line}}\n\n"
-            "I run Orvion in Ahmedabad. We design simple, reliable websites for local "
-            "manufacturers so procurement teams can review your {{product_focus}} and contact "
-            "details in one place.\n\n"
-            "Would it be helpful if I sent over a quick outline of what a compact site could cover?\n\n"
-            "Best,\n"
-            "{{sender_name}}, {{sender_company}}\n\n"
-            "---\n"
-            "{{sender_company}} | {{postal_address}}\n"
+            "Hi,\n\n"
+            "Your {{product_category}} reflects the engineering behind your business.\n\n"
+            "I'm building my portfolio at OrvionTech and would like to offer you a free website, "
+            "with no payment or obligation.\n\n"
+            "Would you be interested?\n\n"
+            "Regards,\n"
+            "{{sender_name}}\n"
+            "{{sender_company}}\n"
+            "www.orviontech.xyz\n\n"
             "{{opt_out_line}}"
         ),
-        "description": "First-touch template for verified prospects without an official standalone website.",
+        "description": "Short, genuine free website offer for manufacturers without a standalone website.",
     },
 ]
 
 DEFAULT_SETTINGS: Dict[str, Dict[str, str]] = {
+    "campaign.objective": {
+        "value": "PORTFOLIO_AND_REPUTATION",
+        "description": "Current business objective for OrvionTech outreach.",
+    },
+    "campaign.offer": {
+        "value": "FREE_WEBSITE_DEVELOPMENT",
+        "description": "Genuine free website design and development offer (no payment or mandatory testimonial).",
+    },
+    "campaign.target_audience": {
+        "value": "Established industrial manufacturers and SMEs in Ahmedabad and surrounding industrial areas",
+        "description": "Target audience for portfolio-building projects.",
+    },
+    "campaign.primary_conversion": {
+        "value": "Business expresses interest in receiving a free website project",
+        "description": "Primary conversion outcome. Testimonials and case studies remain strictly voluntary.",
+    },
+    "campaign.project_capacity_min": {
+        "value": "3",
+        "description": "Minimum initial target for completed free website projects.",
+    },
+    "campaign.project_capacity_max": {
+        "value": "5",
+        "description": "Maximum active/completed free website projects before campaign intake pauses automatically.",
+    },
+    "campaign.eligibility_policy": {
+        "value": "permission_required_under_provider_policy",
+        "description": "Free offers are not automatically exempt from provider restrictions on unsolicited promotional mail.",
+    },
     "target.city": {
         "value": "Ahmedabad",
         "description": "Primary target city for business discovery.",
@@ -86,7 +109,11 @@ DEFAULT_SETTINGS: Dict[str, Dict[str, str]] = {
     },
     "target.categories": {
         "value": "Industrial Boilers,Industrial Valves,CNC Machining & Precision Components,Chemical Manufacturers,Fabrication Works,Plastic Manufacturers",
-        "description": "Comma-separated IndiaMART discovery categories.",
+        "description": "Comma-separated target manufacturing categories for permitted public-search discovery.",
+    },
+    "target.allow_indiamart_scraping": {
+        "value": "false",
+        "description": "Keep false unless written permission is obtained from IndiaMART.",
     },
     "target.include_uncertain_geo": {
         "value": "true",
@@ -98,47 +125,59 @@ DEFAULT_SETTINGS: Dict[str, Dict[str, str]] = {
     },
     "policy.default_daily_cap": {
         "value": "5",
-        "description": "Display target daily cap (operational authority enforces Loop 1 cap).",
+        "description": "Initial maximum daily authorized attempts (configurable ceiling up to 30 in Loop 1).",
     },
     "lm.enabled": {
         "value": "true",
-        "description": "Enable optional local LM drafting adapter (never fabricates when offline).",
+        "description": "Enable optional local LM factual extraction (never fabricates or rewrites full email).",
     },
     "lm.provider": {
-        "value": "ollama",
-        "description": "Local LM adapter mode: 'ollama' or 'openai_compat' (llama-server).",
+        "value": "openai_compat",
+        "description": "Local LM adapter mode: 'openai_compat' (llama-server) or 'ollama'.",
     },
     "lm.base_url": {
-        "value": "http://127.0.0.1:11434",
-        "description": "Loopback/local endpoint URL for the LM runtime.",
+        "value": "http://127.0.0.1:18094",
+        "description": "Loopback/local endpoint URL for the persistent LM runtime.",
     },
     "lm.model": {
-        "value": "qwen2.5:3b",
-        "description": "Installed local model name to use for drafting.",
+        "value": "qwen3-4b-q4-k-m",
+        "description": "Downloaded local Qwen3-4B Q4_K_M model identifier.",
     },
     "lm.timeout_seconds": {
-        "value": "20",
+        "value": "55",
         "description": "HTTP timeout in seconds for local LM calls.",
     },
     "lm.temperature": {
-        "value": "0.2",
-        "description": "Sampling temperature for the local LM adapter.",
+        "value": "0.0",
+        "description": "Sampling temperature for factual extraction.",
     },
     "outreach.sender_name": {
         "value": "Saral Banker",
         "description": "Sender name placed in email sign-off.",
     },
+    "outreach.sender_address": {
+        "value": "hello@orviontech.xyz",
+        "description": "Preserved From address for authorized dispatch.",
+    },
+    "outreach.reply_to": {
+        "value": "hello@orviontech.xyz",
+        "description": "Preserved Reply-To address for authorized dispatch.",
+    },
+    "outreach.alias_verified": {
+        "value": "false",
+        "description": "Set to true only after an authorized diagnostic confirms live alias acceptance and routing.",
+    },
     "outreach.footer_company_name": {
-        "value": "Orvion",
-        "description": "Company identity shown in compliance footer.",
+        "value": "OrvionTech",
+        "description": "Company identity shown in email sign-off.",
     },
     "outreach.footer_postal_address": {
-        "value": "Ahmedabad, Gujarat 380015, India",
-        "description": "Physical postal location shown in compliance footer (update with full street address before sending).",
+        "value": "",
+        "description": "Optional verified business mailing address if required by the selected provider (home number kept private).",
     },
     "outreach.footer_opt_out_text": {
         "value": DEFAULT_OPT_OUT_TEXT,
-        "description": "Required opt-out wording appended to every outbound draft.",
+        "description": "Required opt-out wording included in every outbound draft.",
     },
 }
 
@@ -183,6 +222,24 @@ CREATE TABLE IF NOT EXISTS prospects (
     review_status TEXT NOT NULL DEFAULT 'PENDING_REVIEW'
         CHECK(review_status IN ('PENDING_REVIEW', 'APPROVED_FOR_DRAFT', 'HELD', 'EXCLUDED')),
     review_note TEXT NOT NULL DEFAULT '',
+    eligibility_status TEXT NOT NULL DEFAULT 'held_provider_policy'
+        CHECK(eligibility_status IN ('eligible_permission', 'eligible_self_test', 'held_provider_policy', 'excluded')),
+    eligibility_basis TEXT NOT NULL DEFAULT 'Published contact does not establish recipient permission under provider policy',
+    eligibility_evidence TEXT NOT NULL DEFAULT '',
+    eligibility_checked_at_utc TEXT NOT NULL DEFAULT '',
+    response_status TEXT NOT NULL DEFAULT 'none'
+        CHECK(response_status IN ('none', 'INTERESTED_FREE_WEBSITE', 'INFO_REQUEST', 'NOT_INTERESTED', 'OPT_OUT', 'DELIVERY_FAILURE', 'UNRELATED_OR_UNCERTAIN')),
+    last_response_at_utc TEXT NOT NULL DEFAULT '',
+    last_response_summary TEXT NOT NULL DEFAULT '',
+    project_status TEXT NOT NULL DEFAULT 'none'
+        CHECK(project_status IN ('none', 'scoped', 'active', 'completed', 'declined', 'cancelled')),
+    project_scope_note TEXT NOT NULL DEFAULT '',
+    domain_hosting_agreed INTEGER NOT NULL DEFAULT 0,
+    testimonial_status TEXT NOT NULL DEFAULT 'none'
+        CHECK(testimonial_status IN ('none', 'voluntary_approved', 'declined')),
+    case_study_status TEXT NOT NULL DEFAULT 'none'
+        CHECK(case_study_status IN ('none', 'voluntary_approved', 'declined')),
+    portfolio_approved INTEGER NOT NULL DEFAULT 0,
     enriched_at_utc TEXT NOT NULL DEFAULT '',
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
@@ -306,6 +363,8 @@ def _row_to_prospect(row: sqlite3.Row) -> Dict[str, Any]:
     data = dict(row)
     data["has_website"] = bool(data["has_website"])
     data["email_review_required"] = bool(data["email_review_required"])
+    data["domain_hosting_agreed"] = bool(data.get("domain_hosting_agreed", 0))
+    data["portfolio_approved"] = bool(data.get("portfolio_approved", 0))
     data["mx_records"] = json.loads(data.pop("mx_records_json") or "[]")
     data["products"] = json.loads(data.pop("products_json") or "[]")
     return data
@@ -352,6 +411,25 @@ class WorkspaceStore:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
             conn.execute("PRAGMA journal_mode = WAL")
+            existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(prospects)").fetchall()}
+            migrations = [
+                ("eligibility_status", "TEXT NOT NULL DEFAULT 'held_provider_policy'"),
+                ("eligibility_basis", "TEXT NOT NULL DEFAULT 'Published contact does not establish recipient permission under provider policy'"),
+                ("eligibility_evidence", "TEXT NOT NULL DEFAULT ''"),
+                ("eligibility_checked_at_utc", "TEXT NOT NULL DEFAULT ''"),
+                ("response_status", "TEXT NOT NULL DEFAULT 'none'"),
+                ("last_response_at_utc", "TEXT NOT NULL DEFAULT ''"),
+                ("last_response_summary", "TEXT NOT NULL DEFAULT ''"),
+                ("project_status", "TEXT NOT NULL DEFAULT 'none'"),
+                ("project_scope_note", "TEXT NOT NULL DEFAULT ''"),
+                ("domain_hosting_agreed", "INTEGER NOT NULL DEFAULT 0"),
+                ("testimonial_status", "TEXT NOT NULL DEFAULT 'none'"),
+                ("case_study_status", "TEXT NOT NULL DEFAULT 'none'"),
+                ("portfolio_approved", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE prospects ADD COLUMN {col_name} {col_def}")
             now = utc_now()
             for tmpl in DEFAULT_TEMPLATES:
                 conn.execute(
@@ -515,13 +593,36 @@ class WorkspaceStore:
         email_val = normalize_email(str(prospect.get("contact_email") or "")) if prospect.get("contact_email") else ""
 
         with self._connect() as conn:
-            existing = conn.execute("SELECT id, review_status, review_note FROM prospects WHERE business_id=?", (biz_id,)).fetchone()
+            existing = conn.execute(
+                "SELECT id, review_status, review_note, eligibility_status, eligibility_basis, eligibility_evidence, eligibility_checked_at_utc "
+                "FROM prospects WHERE business_id=?",
+                (biz_id,),
+            ).fetchone()
             pid = existing["id"] if existing else str(prospect.get("id") or f"prsp_{uuid4().hex[:12]}")
             created = existing is None
             review_status = prospect.get("review_status") if created else (existing["review_status"])
             if not review_status:
                 review_status = "PENDING_REVIEW"
             review_note = prospect.get("review_note", "") if created else existing["review_note"]
+            excl_status = str(prospect.get("exclusion_status") or "clear")
+            if excl_status in {"suppressed", "prior_contact"}:
+                elig_status = "excluded"
+                elig_basis = str(prospect.get("eligibility_basis") or prospect.get("exclusion_reason") or "Excluded by suppression or prior contact")
+                elig_evidence = str(prospect.get("eligibility_evidence") or "")
+                elig_checked = now
+            elif created:
+                elig_status = str(prospect.get("eligibility_status") or "held_provider_policy")
+                elig_basis = str(
+                    prospect.get("eligibility_basis")
+                    or "Published contact does not establish recipient permission under provider policy"
+                )
+                elig_evidence = str(prospect.get("eligibility_evidence") or "")
+                elig_checked = str(prospect.get("eligibility_checked_at_utc") or now)
+            else:
+                elig_status = existing["eligibility_status"]
+                elig_basis = existing["eligibility_basis"]
+                elig_evidence = existing["eligibility_evidence"]
+                elig_checked = existing["eligibility_checked_at_utc"]
 
             conn.execute(
                 """INSERT INTO prospects (
@@ -531,8 +632,9 @@ class WorkspaceStore:
                        domain_mx_status, mx_records_json, mailbox_status, role_category,
                        products_json, source_provider, source_url, source_type, discovered_at_utc,
                        extractor_version, exclusion_status, exclusion_reason, review_status,
-                       review_note, enriched_at_utc, created_at_utc, updated_at_utc
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       review_note, eligibility_status, eligibility_basis, eligibility_evidence,
+                       eligibility_checked_at_utc, enriched_at_utc, created_at_utc, updated_at_utc
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(business_id) DO UPDATE SET
                        name=excluded.name,
                        normalized_name=excluded.normalized_name,
@@ -558,6 +660,8 @@ class WorkspaceStore:
                        products_json=CASE WHEN excluded.products_json != '[]' THEN excluded.products_json ELSE prospects.products_json END,
                        exclusion_status=excluded.exclusion_status,
                        exclusion_reason=excluded.exclusion_reason,
+                       eligibility_status=CASE WHEN excluded.exclusion_status IN ('suppressed','prior_contact') THEN 'excluded' ELSE prospects.eligibility_status END,
+                       eligibility_basis=CASE WHEN excluded.exclusion_status IN ('suppressed','prior_contact') THEN excluded.eligibility_basis ELSE prospects.eligibility_basis END,
                        enriched_at_utc=CASE WHEN excluded.enriched_at_utc != '' THEN excluded.enriched_at_utc ELSE prospects.enriched_at_utc END,
                        updated_at_utc=excluded.updated_at_utc
                 """,
@@ -591,10 +695,14 @@ class WorkspaceStore:
                     str(prospect.get("source_type") or ""),
                     str(prospect.get("discovered_at_utc") or now),
                     str(prospect.get("extractor_version") or "leadforge-loop2-v1"),
-                    str(prospect.get("exclusion_status") or "clear"),
+                    excl_status,
                     str(prospect.get("exclusion_reason") or ""),
                     review_status,
                     review_note,
+                    elig_status,
+                    elig_basis,
+                    elig_evidence,
+                    elig_checked,
                     str(prospect.get("enriched_at_utc") or ""),
                     now,
                     now,
@@ -651,6 +759,9 @@ class WorkspaceStore:
         email_category: str = "",
         geo_status: str = "",
         exclusion_status: str = "",
+        eligibility_status: str = "",
+        response_status: str = "",
+        project_status: str = "",
         limit: int = 200,
     ) -> List[Dict[str, Any]]:
         clauses: List[str] = []
@@ -671,6 +782,15 @@ class WorkspaceStore:
         if exclusion_status:
             clauses.append("exclusion_status = ?")
             params.append(exclusion_status)
+        if eligibility_status:
+            clauses.append("eligibility_status = ?")
+            params.append(eligibility_status)
+        if response_status:
+            clauses.append("response_status = ?")
+            params.append(response_status)
+        if project_status:
+            clauses.append("project_status = ?")
+            params.append(project_status)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(max(1, min(limit, 1000)))
         with self._connect(readonly=True) as conn:
@@ -679,6 +799,242 @@ class WorkspaceStore:
                 params,
             ).fetchall()
             return [_row_to_prospect(r) for r in rows]
+
+    def set_prospect_eligibility(
+        self,
+        prospect_id: str,
+        eligibility_status: str,
+        *,
+        basis: str = "",
+        evidence: str = "",
+    ) -> Dict[str, Any]:
+        allowed = {"eligible_permission", "eligible_self_test", "held_provider_policy", "excluded"}
+        if eligibility_status not in allowed:
+            raise ValueError(f"Invalid eligibility_status: {eligibility_status}")
+        if eligibility_status in {"eligible_permission", "eligible_self_test"} and not (evidence or "").strip():
+            raise ValueError(
+                "Documented evidence reference is required to mark a recipient eligible under provider policy"
+            )
+        now = utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, business_id, exclusion_status FROM prospects WHERE id=? OR business_id=?",
+                (prospect_id, prospect_id),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Prospect '{prospect_id}' not found")
+            if row["exclusion_status"] in {"suppressed", "prior_contact"} and eligibility_status != "excluded":
+                raise ValueError("Suppressed or prior-contact prospects cannot be marked eligible")
+            default_basis = {
+                "eligible_permission": "Documented recipient permission or existing relationship established",
+                "eligible_self_test": "Founder-owned or consenting diagnostic recipient",
+                "held_provider_policy": "Published contact does not establish recipient permission under provider policy",
+                "excluded": "Excluded by suppression, prior contact, or operator decision",
+            }[eligibility_status]
+            conn.execute(
+                """UPDATE prospects
+                   SET eligibility_status=?, eligibility_basis=?, eligibility_evidence=?,
+                       eligibility_checked_at_utc=?, updated_at_utc=?
+                   WHERE id=?""",
+                (
+                    eligibility_status,
+                    (basis or default_basis).strip(),
+                    (evidence or "").strip(),
+                    now,
+                    now,
+                    row["id"],
+                ),
+            )
+        self.log_activity(
+            "eligibility",
+            f"Prospect {row['business_id']} eligibility set to {eligibility_status} (does not authorize sending)",
+            details={"prospect_id": row["id"], "eligibility_status": eligibility_status},
+        )
+        return self.get_prospect(row["id"])  # type: ignore[return-value]
+
+    def record_prospect_response(
+        self,
+        prospect_or_email: str,
+        response_status: str,
+        summary: str = "",
+        *,
+        at_utc: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        allowed = {
+            "INTERESTED_FREE_WEBSITE",
+            "INFO_REQUEST",
+            "NOT_INTERESTED",
+            "OPT_OUT",
+            "DELIVERY_FAILURE",
+            "UNRELATED_OR_UNCERTAIN",
+        }
+        if response_status not in allowed:
+            raise ValueError(f"Invalid response_status: {response_status}")
+        now = at_utc or utc_now()
+        needle = (prospect_or_email or "").strip()
+        needle_em = normalize_email(needle) if "@" in needle else ""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, business_id, name, contact_email, review_status, exclusion_status, eligibility_status "
+                "FROM prospects WHERE id=? OR business_id=? OR (contact_email != '' AND lower(contact_email)=?)",
+                (needle, needle, needle_em),
+            ).fetchone()
+            if not row:
+                return None
+            new_review = row["review_status"]
+            new_excl = row["exclusion_status"]
+            new_elig = row["eligibility_status"]
+            new_reason = None
+            if response_status == "OPT_OUT":
+                new_review = "EXCLUDED"
+                new_excl = "suppressed"
+                new_elig = "excluded"
+                new_reason = "Opt-out reply recorded — permanently suppressed"
+            elif response_status == "NOT_INTERESTED":
+                new_review = "HELD"
+            elif response_status == "DELIVERY_FAILURE":
+                new_review = "HELD"
+            if new_reason is not None:
+                conn.execute(
+                    """UPDATE prospects
+                       SET response_status=?, last_response_at_utc=?, last_response_summary=?,
+                           review_status=?, exclusion_status=?, exclusion_reason=?, eligibility_status=?,
+                           updated_at_utc=?
+                       WHERE id=?""",
+                    (response_status, now, (summary or "")[:400], new_review, new_excl, new_reason, new_elig, now, row["id"]),
+                )
+            else:
+                conn.execute(
+                    """UPDATE prospects
+                       SET response_status=?, last_response_at_utc=?, last_response_summary=?,
+                           review_status=?, updated_at_utc=?
+                       WHERE id=?""",
+                    (response_status, now, (summary or "")[:400], new_review, now, row["id"]),
+                )
+        if response_status == "INTERESTED_FREE_WEBSITE":
+            self.log_activity(
+                "founder_alert",
+                f"INTERESTED: {row['name']} ({row['contact_email']}) expressed interest in a free website project.",
+                level="warning",
+                details={"prospect_id": row["id"], "business_id": row["business_id"], "response_status": response_status},
+            )
+        elif response_status == "OPT_OUT":
+            self.log_activity(
+                "opt_out",
+                f"OPT-OUT: {row['name']} ({row['contact_email']}) suppressed permanently.",
+                level="warning",
+                details={"prospect_id": row["id"], "business_id": row["business_id"], "response_status": response_status},
+            )
+        else:
+            self.log_activity(
+                "response",
+                f"Response {response_status} recorded for {row['name']}",
+                details={"prospect_id": row["id"], "business_id": row["business_id"], "response_status": response_status},
+            )
+        return self.get_prospect(row["id"])
+
+    def set_prospect_project(
+        self,
+        prospect_id: str,
+        *,
+        project_status: Optional[str] = None,
+        scope_note: Optional[str] = None,
+        domain_hosting_agreed: Optional[bool] = None,
+        testimonial_status: Optional[str] = None,
+        case_study_status: Optional[str] = None,
+        portfolio_approved: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        if project_status is not None and project_status not in {"none", "scoped", "active", "completed", "declined", "cancelled"}:
+            raise ValueError(f"Invalid project_status: {project_status}")
+        if testimonial_status is not None and testimonial_status not in {"none", "voluntary_approved", "declined"}:
+            raise ValueError(f"Invalid testimonial_status: {testimonial_status}")
+        if case_study_status is not None and case_study_status not in {"none", "voluntary_approved", "declined"}:
+            raise ValueError(f"Invalid case_study_status: {case_study_status}")
+        now = utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM prospects WHERE id=? OR business_id=?",
+                (prospect_id, prospect_id),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Prospect '{prospect_id}' not found")
+            new_proj = project_status if project_status is not None else row["project_status"]
+            if new_proj in {"scoped", "active"} and row["project_status"] not in {"scoped", "active"}:
+                cap = int(self.get_setting("campaign.project_capacity_max", "5") or 5)
+                current = int(conn.execute("SELECT COUNT(*) FROM prospects WHERE project_status IN ('scoped','active','completed')").fetchone()[0])
+                if current >= cap:
+                    raise ValueError(
+                        f"Project capacity reached ({current}/{cap} project slots occupied). Pause intake or increase capacity first."
+                    )
+            conn.execute(
+                """UPDATE prospects
+                   SET project_status=?, project_scope_note=?, domain_hosting_agreed=?,
+                       testimonial_status=?, case_study_status=?, portfolio_approved=?,
+                       updated_at_utc=?
+                   WHERE id=?""",
+                (
+                    new_proj,
+                    scope_note.strip() if scope_note is not None else row["project_scope_note"],
+                    (1 if domain_hosting_agreed else 0) if domain_hosting_agreed is not None else row["domain_hosting_agreed"],
+                    testimonial_status if testimonial_status is not None else row["testimonial_status"],
+                    case_study_status if case_study_status is not None else row["case_study_status"],
+                    (1 if portfolio_approved else 0) if portfolio_approved is not None else row["portfolio_approved"],
+                    now,
+                    row["id"],
+                ),
+            )
+        self.log_activity(
+            "project",
+            f"Updated project state for {row['name']}: status={new_proj}",
+            details={"prospect_id": row["id"], "project_status": new_proj},
+        )
+        return self.get_prospect(row["id"])  # type: ignore[return-value]
+
+    def campaign_capacity_status(self) -> Dict[str, Any]:
+        settings = self.get_settings()
+        def _sv(k: str, d: str) -> str:
+            return settings[k]["value"] if k in settings else d
+        cap_min = int(_sv("campaign.project_capacity_min", "3") or 3)
+        cap_max = int(_sv("campaign.project_capacity_max", "5") or 5)
+        with self._connect(readonly=True) as conn:
+            active = int(conn.execute("SELECT COUNT(*) FROM prospects WHERE project_status IN ('scoped','active')").fetchone()[0])
+            completed = int(conn.execute("SELECT COUNT(*) FROM prospects WHERE project_status = 'completed'").fetchone()[0])
+            interested = int(conn.execute("SELECT COUNT(*) FROM prospects WHERE response_status = 'INTERESTED_FREE_WEBSITE'").fetchone()[0])
+            testimonials = int(conn.execute("SELECT COUNT(*) FROM prospects WHERE testimonial_status = 'voluntary_approved'").fetchone()[0])
+            case_studies = int(conn.execute("SELECT COUNT(*) FROM prospects WHERE case_study_status = 'voluntary_approved'").fetchone()[0])
+            portfolio_items = int(conn.execute("SELECT COUNT(*) FROM prospects WHERE portfolio_approved = 1").fetchone()[0])
+        occupied = active + completed
+        intake_paused = occupied >= cap_max
+        return {
+            "objective": _sv("campaign.objective", "PORTFOLIO_AND_REPUTATION"),
+            "offer": _sv("campaign.offer", "FREE_WEBSITE_DEVELOPMENT"),
+            "target_audience": _sv("campaign.target_audience", "Established industrial manufacturers and SMEs in Ahmedabad and surrounding industrial areas"),
+            "primary_conversion": _sv("campaign.primary_conversion", "Business expresses interest in receiving a free website project"),
+            "capacity_min": cap_min,
+            "capacity_max": cap_max,
+            "active_projects": active,
+            "completed_projects": completed,
+            "occupied_slots": occupied,
+            "remaining_slots": max(0, cap_max - occupied),
+            "intake_paused": intake_paused,
+            "interested_businesses": interested,
+            "voluntary_testimonials": testimonials,
+            "approved_case_studies": case_studies,
+            "approved_portfolio_examples": portfolio_items,
+        }
+
+    def list_founder_alerts(self, *, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._connect(readonly=True) as conn:
+            rows = conn.execute(
+                "SELECT * FROM activity_log WHERE category IN ('founder_alert', 'opt_out') ORDER BY id DESC LIMIT ?",
+                (max(1, min(limit, 100)),),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["details"] = json.loads(d.pop("details_json") or "{}")
+            out.append(d)
+        return out
 
     def set_prospect_review(self, prospect_id: str, review_status: str, note: str = "") -> Dict[str, Any]:
         if review_status not in {"PENDING_REVIEW", "APPROVED_FOR_DRAFT", "HELD", "EXCLUDED"}:
@@ -866,6 +1222,11 @@ class WorkspaceStore:
                 "prospects_pending": _cnt("SELECT COUNT(*) FROM prospects WHERE review_status='PENDING_REVIEW'"),
                 "prospects_approved": _cnt("SELECT COUNT(*) FROM prospects WHERE review_status='APPROVED_FOR_DRAFT'"),
                 "prospects_excluded": _cnt("SELECT COUNT(*) FROM prospects WHERE exclusion_status IN ('suppressed','prior_contact')"),
+                "prospects_eligible": _cnt("SELECT COUNT(*) FROM prospects WHERE eligibility_status IN ('eligible_permission','eligible_self_test')"),
+                "prospects_held_policy": _cnt("SELECT COUNT(*) FROM prospects WHERE eligibility_status='held_provider_policy'"),
+                "prospects_interested": _cnt("SELECT COUNT(*) FROM prospects WHERE response_status='INTERESTED_FREE_WEBSITE'"),
+                "projects_active": _cnt("SELECT COUNT(*) FROM prospects WHERE project_status IN ('scoped','active')"),
+                "projects_completed": _cnt("SELECT COUNT(*) FROM prospects WHERE project_status='completed'"),
                 "prospects_freemail": _cnt("SELECT COUNT(*) FROM prospects WHERE email_category='freemail'"),
                 "prospects_with_email": _cnt("SELECT COUNT(*) FROM prospects WHERE contact_email != ''"),
                 "prospects_with_website": _cnt("SELECT COUNT(*) FROM prospects WHERE has_website = 1"),

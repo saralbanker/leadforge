@@ -47,6 +47,139 @@ class Deadlines:
                 "Invalid provider deadlines")
 
 
+def load_env_secret(path: Path, env_key: str, *, deadline: float | None = None) -> bytes:
+    """Read one KEY=VALUE secret from an owner-only (0600) dotenv file without logging it."""
+    if deadline is not None:
+        check_deadline(deadline)
+    if not isinstance(env_key, str) or not env_key.strip() or "=" in env_key:
+        raise ProtocolError("Invalid credential key name")
+    target = Path(path)
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.geteuid()
+                and info.st_mode & 0o077 == 0
+                and info.st_size <= 16384,
+                "Private owner-only credential file required",
+            )
+            content = stream.read(16385).decode("utf-8", errors="strict")
+    except (OSError, ValueError, UnicodeDecodeError):
+        raise ProtocolError("Provider credential unavailable") from None
+    secret_str = None
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, sep, val = line.partition("=")
+        if sep != "=":
+            continue
+        if key.strip() == env_key:
+            cleaned = val.strip()
+            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+                cleaned = cleaned[1:-1]
+            secret_str = cleaned
+            break
+    if not secret_str:
+        raise ProtocolError("Configured credential key is missing")
+    secret = secret_str.encode("ascii", errors="strict")
+    if not (0 < len(secret) <= 4096 and all(32 <= byte <= 126 for byte in secret)):
+        raise ProtocolError("Invalid provider secret")
+    if deadline is not None:
+        check_deadline(deadline)
+    return secret
+
+
+def preflight_smtp_auth(
+    *,
+    hostname: str,
+    port: int,
+    login: str,
+    secret_file: Path,
+    secret_env_key: str = "GMAIL_APP_PASSWORD",
+    timeout: float = 10.0,
+) -> dict:
+    """Verify TLS + EHLO + SMTP AUTH only. Never issues MAIL FROM, RCPT TO, or DATA."""
+    account_address(login)
+    require(isinstance(hostname, str) and DOMAIN.fullmatch(hostname), "Valid DNS hostname required")
+    require(type(port) is int and 0 < port <= 65535, "Valid port required")
+    require(os.environ.get("LEADFORGE_STRICT_OFFLINE") != "1", "Live provider connectivity is disabled")
+    started = time.monotonic()
+    deadline = started + max(1.0, min(float(timeout), 30.0))
+    t0 = time.monotonic()
+    secret = load_env_secret(secret_file, secret_env_key, deadline=deadline)
+    cred_s = round(time.monotonic() - t0, 5)
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    t1 = time.monotonic()
+    raw_sock = socket.create_connection((hostname, port), timeout=max(0.1, deadline - time.monotonic()))
+    try:
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=hostname)
+        tls_version = tls_sock.version()
+        with tls_sock:
+            tls_sock.settimeout(max(0.1, deadline - time.monotonic()))
+            with tls_sock.makefile("rb") as reader:
+                greeting = reader.readline(1024)
+                connect_s = round(time.monotonic() - t1, 5)
+                if not greeting.startswith(b"220"):
+                    raise ProtocolError("Unexpected SMTP greeting")
+                t2 = time.monotonic()
+                tls_sock.sendall(b"EHLO leadforge.local\r\n")
+                ehlo_code = 0
+                while True:
+                    line = reader.readline(1024)
+                    if not line:
+                        raise ProtocolError("Provider closed connection during EHLO")
+                    if len(line) >= 4 and line[:3].isdigit():
+                        ehlo_code = int(line[:3])
+                        if line[3:4] != b"-":
+                            break
+                ehlo_s = round(time.monotonic() - t2, 5)
+                if ehlo_code != 250:
+                    raise ProtocolError(f"Unexpected EHLO status: {ehlo_code}")
+                t3 = time.monotonic()
+                cred = b64encode(b"\0" + login.encode("ascii") + b"\0" + secret)
+                tls_sock.sendall(b"AUTH PLAIN " + cred + b"\r\n")
+                auth_line = reader.readline(1024)
+                auth_s = round(time.monotonic() - t3, 5)
+                auth_code = int(auth_line[:3]) if len(auth_line) >= 3 and auth_line[:3].isdigit() else 0
+                enhanced = ""
+                parts = auth_line.decode("ascii", errors="replace").split()
+                if len(parts) >= 2 and parts[1].count(".") == 2:
+                    enhanced = parts[1]
+                try:
+                    tls_sock.sendall(b"QUIT\r\n")
+                except OSError:
+                    pass
+                return {
+                    "operation": "SMTP AUTH preflight only",
+                    "mail_transaction_commands": 0,
+                    "hostname": hostname,
+                    "port": port,
+                    "login": login,
+                    "tls": tls_version,
+                    "credential_load_seconds": cred_s,
+                    "connection_tls_greeting_seconds": connect_s,
+                    "ehlo_smtp_code": ehlo_code,
+                    "ehlo_seconds": ehlo_s,
+                    "authentication_seconds": auth_s,
+                    "smtp_auth_code": auth_code,
+                    "enhanced_status": enhanced,
+                    "outcome": "authenticated" if auth_code == 235 else "rejected",
+                    "total_seconds": round(time.monotonic() - started, 5),
+                }
+    except Exception:
+        try:
+            raw_sock.close()
+        except OSError:
+            pass
+        raise
+
+
 @dataclass(frozen=True)
 class Provider:
     protocol: str
@@ -62,6 +195,7 @@ class Provider:
     uid_page_size: int = 512
     login: str | None = None
     auth: str = "password"
+    secret_env_key: str | None = None
 
     def __post_init__(self):
         account_address(self.account)
@@ -110,6 +244,8 @@ class Provider:
 
     def password(self, deadline):
         """Read the single account credential without carrying it in profile or evidence bytes."""
+        if self.secret_env_key is not None:
+            return load_env_secret(self.secret_file, self.secret_env_key, deadline=deadline)
         check_deadline(deadline)
         try:
             fd = os.open(self.secret_file, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)

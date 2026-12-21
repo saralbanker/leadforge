@@ -772,6 +772,97 @@ def qualify_and_stage_prospect(
     return record, outcome
 
 
+async def run_official_site_pipeline(
+    store: WorkspaceStore,
+    candidates: Sequence[Dict[str, Any]],
+    *,
+    enrich_websites: bool = True,
+    check_mx: bool = False,
+    operational_db: Optional[str | Path] = None,
+    source_db: Optional[str | Path] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> Dict[str, Any]:
+    """Qualify permitted public-search official-website candidates without IndiaMART scraping.
+
+    Checks project capacity first so campaign intake pauses automatically when full.
+    """
+    capacity = store.campaign_capacity_status()
+    if capacity["intake_paused"]:
+        store.log_activity(
+            "intake_paused",
+            f"Campaign intake paused: {capacity['occupied_slots']}/{capacity['capacity_max']} free project slots filled.",
+            level="warning",
+        )
+        return {
+            "status": "intake_paused",
+            "source_url": "official_site_search",
+            "error": f"Project capacity reached ({capacity['occupied_slots']}/{capacity['capacity_max']}). Intake paused.",
+            "counts": {"discovered": len(candidates), "staged": 0, "duplicate": 0, "excluded": 0, "outside_ahmedabad": 0},
+            "prospect_ids": [],
+            "capacity": capacity,
+        }
+
+    pin_prefixes = [p.strip() for p in store.get_setting("target.pin_prefixes", "380,382").split(",") if p.strip()]
+    exclusions = load_exclusions(operational_db=operational_db, source_db=source_db)
+    existing_keys = store.find_existing_keys()
+    counts = {"discovered": len(candidates), "staged": 0, "duplicate": 0, "excluded": 0, "outside_ahmedabad": 0}
+    staged_ids: List[str] = []
+    mx_agg = EmailCandidateAggregator(verify_mx=True) if check_mx else None
+
+    for item in candidates:
+        rec = dict(item)
+        rec.setdefault("source_provider", "official_site_search")
+        rec.setdefault("source_type", "official_site_search")
+        rec.setdefault("city", "Ahmedabad")
+        rec.setdefault("discovered_at_utc", utc_now())
+        if not rec.get("website_domain") and rec.get("website_url"):
+            rec["website_domain"] = normalize_domain(str(rec["website_url"]))
+        enr = None
+        if enrich_websites and rec.get("website_url"):
+            enr = await enrich_official_website(
+                str(rec["website_url"]), check_mx=check_mx, mx_aggregator=mx_agg, client=http_client
+            )
+        elif check_mx and rec.get("contact_email"):
+            agg = mx_agg or EmailCandidateAggregator(verify_mx=True)
+            dom_res = await agg.validate_domain_mx(str(rec["contact_email"]).split("@", 1)[1])
+            em = str(rec["contact_email"])
+            enr = {
+                "best_email": em,
+                "emails": [],
+                "observations": [],
+                "domain_mx_status": dom_res.status,
+                "mx_records": list(dom_res.mx_records),
+                "mailbox_status": MAILBOX_FREEMAIL if classify_email_category(em)["email_category"] == "freemail" else MAILBOX_DELIVERABILITY_UNKNOWN,
+                "role_category": classify_role_category(em),
+            }
+        # Avoid overwriting existing approved records on duplicate qualification
+        norm_name = rec.get("normalized_name") or normalize_business_name_key(str(rec.get("name") or ""))
+        web_dom = normalize_domain(str(rec.get("website_domain") or rec.get("website_url") or ""))
+        if (norm_name and norm_name in existing_keys["normalized_names"]) or (web_dom and web_dom in existing_keys["domains"]):
+            counts["duplicate"] += 1
+            continue
+        saved, outcome = qualify_and_stage_prospect(
+            store, rec, exclusions=exclusions, existing_keys=existing_keys,
+            enrichment=enr, pin_prefixes=pin_prefixes,
+        )
+        counts[outcome] += 1
+        staged_ids.append(saved["id"])
+
+    store.log_activity(
+        "discovery",
+        f"Official-site qualification: {counts['staged']} staged, {counts['duplicate']} duplicates, {counts['excluded']} excluded",
+        details={"source_type": "official_site_search", **counts},
+    )
+    return {
+        "status": "ok",
+        "source_url": "official_site_search",
+        "error": None,
+        "counts": counts,
+        "prospect_ids": staged_ids,
+        "capacity": capacity,
+    }
+
+
 async def run_discovery_pipeline(
     store: WorkspaceStore,
     *,
@@ -783,8 +874,39 @@ async def run_discovery_pipeline(
     operational_db: Optional[str | Path] = None,
     source_db: Optional[str | Path] = None,
     http_client: Optional[httpx.AsyncClient] = None,
+    allow_indiamart: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Run one complete discovery -> website enrichment -> qualification -> staging pass."""
+    """Run one complete discovery -> website enrichment -> qualification -> staging pass.
+
+    Checks project capacity first. IndiaMART scraping is disabled unless explicitly
+    permitted (`allow_indiamart=True` or workspace setting `target.allow_indiamart_scraping=true`).
+    """
+    capacity = store.campaign_capacity_status()
+    if capacity["intake_paused"]:
+        store.log_activity(
+            "intake_paused",
+            f"Campaign intake paused: {capacity['occupied_slots']}/{capacity['capacity_max']} free project slots filled.",
+            level="warning",
+        )
+        return {
+            "status": "intake_paused",
+            "source_url": "",
+            "error": f"Project capacity reached ({capacity['occupied_slots']}/{capacity['capacity_max']}). Intake paused.",
+            "counts": {"discovered": 0, "staged": 0, "duplicate": 0, "excluded": 0, "outside_ahmedabad": 0},
+            "prospect_ids": [],
+            "capacity": capacity,
+        }
+    if allow_indiamart is None:
+        allow_indiamart = store.get_setting("target.allow_indiamart_scraping", "false").lower() in {"true", "1", "yes"}
+    if not allow_indiamart:
+        return {
+            "status": "source_restricted",
+            "source_url": build_indiamart_url(category, city),
+            "error": "Systematic IndiaMART scraping is disabled without written permission. Use permitted official-site search candidates.",
+            "counts": {"discovered": 0, "staged": 0, "duplicate": 0, "excluded": 0, "outside_ahmedabad": 0},
+            "prospect_ids": [],
+            "capacity": capacity,
+        }
     pin_prefixes = [p.strip() for p in store.get_setting("target.pin_prefixes", "380,382").split(",") if p.strip()]
     exclusions = load_exclusions(operational_db=operational_db, source_db=source_db)
     existing_keys = store.find_existing_keys()

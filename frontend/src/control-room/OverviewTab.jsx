@@ -16,6 +16,7 @@ const stateBadgeClass = (state) => {
 export default function OverviewTab({ data, onRefresh, onNavigate }) {
   const op = data?.operational || {};
   const ws = data?.workspace || {};
+  const camp = data?.campaign || {};
   const lm = data?.lm || {};
   const cap = op.daily_cap || 5;
   const used = op.daily_used || 0;
@@ -59,10 +60,16 @@ export default function OverviewTab({ data, onRefresh, onNavigate }) {
 
       <div className="metric-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '1rem' }}>
         <MetricCard Icon={Clock} value={`${used} / ${cap}`} label="Daily Quota (Loop 1)" accent="#14b8a6" />
-        <MetricCard Icon={Users} value={ws.prospects_total ?? 0} label="Staged Prospects" />
-        <MetricCard Icon={CheckCircle2} value={ws.prospects_approved ?? 0} label="Approved for Draft" accent="#10b981" />
+        <MetricCard
+          Icon={CheckCircle2}
+          value={`${camp.occupied_slots ?? 0} / ${camp.capacity_max ?? 5}`}
+          label={camp.intake_paused ? 'Projects (Intake Paused)' : 'Free Website Projects'}
+          accent={camp.intake_paused ? '#f59e0b' : '#10b981'}
+        />
+        <MetricCard Icon={Users} value={ws.prospects_eligible ?? 0} label="Policy-Eligible" accent="#10b981" />
+        <MetricCard Icon={ShieldAlert} value={ws.prospects_held_policy ?? 0} label="Draft Ready / Held (Policy)" accent="#f59e0b" />
         <MetricCard Icon={FileText} value={ws.drafts_approved ?? 0} label="Approved Drafts" accent="#14b8a6" />
-        <MetricCard Icon={Mail} value={ws.prospects_freemail ?? 0} label="Freemail (Review)" accent="#f59e0b" />
+        <MetricCard Icon={Mail} value={ws.prospects_interested ?? 0} label="Interested Businesses" accent="#10b981" />
         <MetricCard
           Icon={Cpu}
           value={lm.connected ? (lm.model_available ? 'Ready' : 'No Model') : 'Offline'}
@@ -75,6 +82,8 @@ export default function OverviewTab({ data, onRefresh, onNavigate }) {
         <section className="panel">
           <h2 className="panel-title"><ShieldCheck size={16} /> Readiness & Schedule</h2>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', fontSize: '0.88rem' }}>
+            <div className="detail-row"><span>Campaign / Offer:</span><strong>{camp.objective || 'PORTFOLIO_AND_REPUTATION'} · {camp.offer || 'FREE_WEBSITE_DEVELOPMENT'}</strong></div>
+            <div className="detail-row"><span>Voluntary Outcomes:</span><strong>{camp.voluntary_testimonials ?? 0} testimonials · {camp.approved_case_studies ?? 0} case studies</strong></div>
             <div className="detail-row"><span>Window (IST):</span><strong>{(op.window_ist || ['10:00', '17:00']).join('–')}</strong></div>
             <div className="detail-row"><span>Allowed Days:</span><strong>{(op.days || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri']).join(', ')}</strong></div>
             <div className="detail-row"><span>Pacing:</span><strong>{op.pacing_seconds ?? 120}s durable interval</strong></div>

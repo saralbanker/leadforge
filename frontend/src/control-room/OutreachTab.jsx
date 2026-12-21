@@ -175,7 +175,10 @@ export default function OutreachTab({ apiBase, onChanged }) {
                 <input type="checkbox" checked={selectedDraftIds.includes(d.id)} onChange={() => toggleDraft(d.id)} />
                 <strong>{d.recipient_email}</strong>
                 <span style={{ color: 'var(--text-secondary)' }}>{d.subject}</span>
-                <span style={{ marginLeft: 'auto', color: 'var(--text-muted)', fontSize: '0.74rem' }}>{d.business_id}</span>
+                <span className={`status-badge ${d.eligibility_status === 'eligible_permission' || d.eligibility_status === 'eligible_self_test' ? 'status-badge-approved' : 'status-badge-pending'}`} style={{ marginLeft: 'auto' }}>
+                  {d.eligibility_status || 'held_provider_policy'}
+                </span>
+                <span style={{ color: 'var(--text-muted)', fontSize: '0.74rem' }}>{d.business_id}</span>
               </label>
             ))}
           </div>

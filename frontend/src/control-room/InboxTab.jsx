@@ -81,6 +81,20 @@ export default function InboxTab({ apiBase, onChanged }) {
         </div>
       )}
 
+      {(data?.founder_alerts || []).length > 0 && (
+        <section className="panel">
+          <h2 className="panel-title"><ShieldAlert size={16} /> Founder Alerts ({data.founder_alerts.length})</h2>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+            {data.founder_alerts.map((a) => (
+              <div key={a.id} style={{ padding: '0.55rem 0.75rem', borderRadius: 6, background: a.category === 'founder_alert' ? 'rgba(16,185,129,0.1)' : 'rgba(239,68,68,0.08)', border: '1px solid var(--border-color)', fontSize: '0.82rem' }}>
+                <strong>{a.category === 'founder_alert' ? 'INTERESTED' : 'OPT-OUT'}</strong> — {a.message}
+                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{a.ts_utc}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       <section className="panel">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
           <h2 className="panel-title" style={{ margin: 0, border: 'none', padding: 0 }}><Inbox size={16} /> Replies, Bounces, Opt-Outs & Opportunities</h2>

@@ -15,6 +15,8 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
   const [reviewFilter, setReviewFilter] = useState('');
   const [emailFilter, setEmailFilter] = useState('');
   const [geoFilter, setGeoFilter] = useState('');
+  const [eligibilityFilter, setEligibilityFilter] = useState('');
+  const [eligEvidence, setEligEvidence] = useState('');
   const [selected, setSelected] = useState(null);
   const [busy, setBusy] = useState(false);
 
@@ -31,6 +33,7 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
       if (reviewFilter) qs.set('review_status', reviewFilter);
       if (emailFilter) qs.set('email_category', emailFilter);
       if (geoFilter) qs.set('geo_status', geoFilter);
+      if (eligibilityFilter) qs.set('eligibility_status', eligibilityFilter);
       const res = await fetch(`${apiBase}/control-room/prospects?${qs.toString()}`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to load prospects');
@@ -40,7 +43,7 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
     } finally {
       setLoading(false);
     }
-  }, [apiBase, search, reviewFilter, emailFilter, geoFilter]);
+  }, [apiBase, search, reviewFilter, emailFilter, geoFilter, eligibilityFilter]);
 
   useEffect(() => {
     loadProspects();
@@ -121,6 +124,53 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
       } else {
         setMessage(`IndiaMART (${category}, ${city}): ${data.counts.staged} staged, ${data.counts.duplicate} duplicates, ${data.counts.excluded} excluded.`);
       }
+      await loadProspects();
+      onChanged?.();
+    } catch (err) {
+      setError(String(err.message || err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEligibility = async (id, eligibilityStatus) => {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const res = await fetch(`${apiBase}/control-room/prospects/${encodeURIComponent(id)}/eligibility`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eligibility_status: eligibilityStatus, evidence: eligEvidence.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Eligibility update failed');
+      setSelected(data.prospect);
+      setEligEvidence('');
+      setMessage(`Eligibility set to ${eligibilityStatus}. Does NOT authorize sending.`);
+      await loadProspects();
+      onChanged?.();
+    } catch (err) {
+      setError(String(err.message || err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleProjectUpdate = async (id, payload) => {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const res = await fetch(`${apiBase}/control-room/prospects/${encodeURIComponent(id)}/project`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Project update failed');
+      setSelected(data.prospect);
+      setMessage(`Project updated (${data.prospect.project_status}).`);
       await loadProspects();
       onChanged?.();
     } catch (err) {
@@ -216,6 +266,13 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
               <option value="ahmedabad_uncertain">Ahmedabad Uncertain</option>
               <option value="outside_ahmedabad">Outside Ahmedabad</option>
             </select>
+            <select className="form-input" value={eligibilityFilter} onChange={(e) => setEligibilityFilter(e.target.value)} style={{ width: 195, padding: '0.5rem' }}>
+              <option value="">All Eligibility</option>
+              <option value="eligible_permission">Eligible (Permission)</option>
+              <option value="eligible_self_test">Eligible (Diagnostic)</option>
+              <option value="held_provider_policy">Held (Provider Policy)</option>
+              <option value="excluded">Excluded</option>
+            </select>
           </div>
           <button className="btn-secondary" onClick={loadProspects}><RefreshCw size={14} /> Refresh</button>
         </div>
@@ -233,6 +290,7 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
                   <th style={{ padding: '0.55rem' }}>Area / Geo</th>
                   <th style={{ padding: '0.55rem' }}>Email & Provider</th>
                   <th style={{ padding: '0.55rem' }}>MX / Mailbox</th>
+                  <th style={{ padding: '0.55rem' }}>Eligibility</th>
                   <th style={{ padding: '0.55rem' }}>Status</th>
                   <th style={{ padding: '0.55rem' }}>Actions</th>
                 </tr>
@@ -261,6 +319,17 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
                     <td style={{ padding: '0.55rem', fontSize: '0.74rem' }}>
                       <div>MX: <strong>{p.domain_mx_status}</strong></div>
                       <div style={{ color: 'var(--text-muted)' }}>Mailbox: {p.mailbox_status}</div>
+                    </td>
+                    <td style={{ padding: '0.55rem', fontSize: '0.74rem' }}>
+                      <span className={`status-badge ${p.eligibility_status === 'eligible_permission' || p.eligibility_status === 'eligible_self_test' ? 'status-badge-approved' : p.eligibility_status === 'excluded' ? 'status-badge-failed' : 'status-badge-pending'}`}>
+                        {p.eligibility_status || 'held_provider_policy'}
+                      </span>
+                      {p.response_status && p.response_status !== 'none' && (
+                        <div style={{ fontSize: '0.7rem', color: '#10b981', marginTop: 2 }}>{p.response_status}</div>
+                      )}
+                      {p.project_status && p.project_status !== 'none' && (
+                        <div style={{ fontSize: '0.7rem', color: 'var(--color-accent)', marginTop: 2 }}>project: {p.project_status}</div>
+                      )}
                     </td>
                     <td style={{ padding: '0.55rem' }}>
                       <span className={`status-badge ${p.review_status === 'APPROVED_FOR_DRAFT' ? 'status-badge-approved' : p.review_status === 'EXCLUDED' ? 'status-badge-failed' : 'status-badge-pending'}`}>
@@ -305,6 +374,24 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
             <div className="detail-row"><span>Domain MX:</span><strong>{selected.domain_mx_status}</strong></div>
             <div className="detail-row"><span>Mailbox Status:</span><strong>{selected.mailbox_status}</strong></div>
             <div className="detail-row"><span>Exclusion:</span><strong>{selected.exclusion_status}{selected.exclusion_reason ? ` — ${selected.exclusion_reason}` : ''}</strong></div>
+            <div className="detail-row"><span>Outreach Eligibility:</span><strong>{selected.eligibility_status || 'held_provider_policy'}</strong></div>
+            <div className="detail-row"><span>Eligibility Basis:</span><strong>{selected.eligibility_basis || '—'}</strong></div>
+            <div className="detail-row"><span>Response:</span><strong>{selected.response_status || 'none'}</strong></div>
+            <div className="detail-row"><span>Project:</span><strong>{selected.project_status || 'none'}</strong></div>
+            <div className="detail-row"><span>Voluntary Testimonial / Case Study:</span><strong>{selected.testimonial_status || 'none'} / {selected.case_study_status || 'none'}</strong></div>
+            <div style={{ marginTop: '0.75rem', padding: '0.6rem', borderRadius: 8, background: 'rgba(11,15,25,0.45)', border: '1px solid var(--border-color)' }}>
+              <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginBottom: 4 }}>Update Provider-Policy Eligibility (evidence required for eligible)</div>
+              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                <input className="form-input" placeholder="Consent / opt-in evidence ref" value={eligEvidence} onChange={(e) => setEligEvidence(e.target.value)} style={{ flex: 1, minWidth: 160, padding: '0.35rem 0.6rem', fontSize: '0.78rem' }} />
+                <button className="btn-secondary" style={{ fontSize: '0.74rem', padding: '0.35rem 0.55rem' }} disabled={busy} onClick={() => handleEligibility(selected.id, 'eligible_permission')}>Mark Eligible</button>
+                <button className="btn-secondary" style={{ fontSize: '0.74rem', padding: '0.35rem 0.55rem' }} disabled={busy} onClick={() => handleEligibility(selected.id, 'held_provider_policy')}>Hold (Policy)</button>
+              </div>
+              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: 6 }}>
+                <button className="btn-secondary" style={{ fontSize: '0.74rem', padding: '0.3rem 0.5rem' }} disabled={busy} onClick={() => handleProjectUpdate(selected.id, { project_status: 'active' })}>Start Free Project</button>
+                <button className="btn-secondary" style={{ fontSize: '0.74rem', padding: '0.3rem 0.5rem' }} disabled={busy} onClick={() => handleProjectUpdate(selected.id, { project_status: 'completed' })}>Mark Completed</button>
+                <button className="btn-secondary" style={{ fontSize: '0.74rem', padding: '0.3rem 0.5rem' }} disabled={busy} onClick={() => handleProjectUpdate(selected.id, { testimonial_status: 'voluntary_approved' })}>Voluntary Testimonial</button>
+              </div>
+            </div>
             {selected.products?.length > 0 && (
               <div style={{ marginTop: '0.75rem' }}>
                 <div className="detail-section-title">Products / Offerings</div>
