@@ -686,13 +686,16 @@ class WorkspaceStore:
         now = utc_now()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, business_id, exclusion_status FROM prospects WHERE id=? OR business_id=?",
+                "SELECT id, business_id, exclusion_status, geo_status, contact_email FROM prospects WHERE id=? OR business_id=?",
                 (prospect_id, prospect_id),
             ).fetchone()
             if not row:
                 raise KeyError(f"Prospect '{prospect_id}' not found")
-            if review_status == "APPROVED_FOR_DRAFT" and row["exclusion_status"] in {"suppressed", "prior_contact"}:
-                raise ValueError(f"Cannot approve excluded prospect ({row['exclusion_status']})")
+            if review_status == "APPROVED_FOR_DRAFT":
+                if row["exclusion_status"] != "clear" or row["geo_status"] == "outside_ahmedabad":
+                    raise ValueError("Cannot approve an excluded or out-of-area prospect")
+                if not row["contact_email"]:
+                    raise ValueError("A recipient address is required before approving a prospect")
             conn.execute(
                 "UPDATE prospects SET review_status=?, review_note=?, updated_at_utc=? WHERE id=?",
                 (review_status, (note or "").strip(), now, row["id"]),

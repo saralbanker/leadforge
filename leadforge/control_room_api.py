@@ -552,6 +552,8 @@ def create_control_room_router(
         prospect = ws.get_prospect(req.prospect_id)
         if not prospect:
             raise HTTPException(status_code=404, detail="Prospect not found")
+        if prospect["review_status"] != "APPROVED_FOR_DRAFT" or prospect["exclusion_status"] != "clear":
+            raise HTTPException(status_code=409, detail="Approve an eligible prospect before drafting")
         template = ws.get_template(req.template_id)
         if not template:
             raise HTTPException(status_code=404, detail=f"Template '{req.template_id}' not found")

@@ -25,14 +25,14 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
     try {
       const [tRes, pRes, dRes, lRes] = await Promise.all([
         fetch(`${apiBase}/control-room/templates`),
-        fetch(`${apiBase}/control-room/prospects?limit=200`),
+        fetch(`${apiBase}/control-room/prospects?limit=200&review_status=APPROVED_FOR_DRAFT`),
         fetch(`${apiBase}/control-room/drafts`),
         fetch(`${apiBase}/control-room/lm/status`),
       ]);
       const [tData, pData, dData, lData] = await Promise.all([tRes.json(), pRes.json(), dRes.json(), lRes.json()]);
       setTemplates(tData.items || []);
       setPlaceholders(tData.allowed_placeholders || []);
-      setProspects((pData.items || []).filter((p) => p.contact_email));
+      setProspects((pData.items || []).filter((p) => p.contact_email && p.exclusion_status === 'clear'));
       setDrafts(dData.items || []);
       setLmStatus(lData);
       const found = (tData.items || []).find((t) => t.id === selectedTemplateId) || (tData.items || [])[0];

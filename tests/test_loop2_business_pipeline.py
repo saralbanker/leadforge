@@ -41,7 +41,8 @@ from leadforge.pipeline import (
 
 
 from test_operational_phase2 import apply, approval, dsn, tls  # noqa: F401
-from test_operational_provider import ACCOUNT, FOLDERS, capture, loopback, smtp_session  # noqa: F401
+import test_operational_provider
+from test_operational_provider import FOLDERS, capture, loopback, smtp_session  # noqa: F401
 from leadforge.operational.synthetic import decode, digest
 
 
@@ -423,6 +424,8 @@ def test_template_and_draft_deterministic_validation():
 
 
 def test_control_room_full_flow_and_held_candidate(tmp_path, loopback, monkeypatch):  # noqa: F811
+    alias = "hello@orviontech.xyz"
+    monkeypatch.setattr(test_operational_provider, "ACCOUNT", alias)
     now = int(datetime(2026, 12, 21, 10, 0, tzinfo=persistence.IST).timestamp())
     monkeypatch.setattr(persistence, "_now", lambda: now)
     src_db = _make_lean_source_db(tmp_path / "src.db")
@@ -481,10 +484,18 @@ def test_control_room_full_flow_and_held_candidate(tmp_path, loopback, monkeypat
     recipient = prospects[0]["contact_email"]
     assert recipient == "sales@apexboilers.example"
     scheduler.register_campaign(
-        op_store, campaign_id="ahmedabad-t1", sender=ACCOUNT,
+        op_store, campaign_id="ahmedabad-t1", sender=alias,
         frozen_list=f"business_id,email\n{prospects[0]['business_id']},{recipient}\n".encode(),
         template=b"Orvion template v1", daily_cap=5,
     )
+
+    assert client.post("/api/control-room/drafts/generate", json={
+        "prospect_id": pid, "template_id": "orvion-website-t1",
+    }).status_code == 409
+    mumbai = client.get("/api/control-room/prospects?search=Mumbai").json()["items"][0]
+    assert client.post(f"/api/control-room/prospects/{mumbai['id']}/review", json={
+        "review_status": "APPROVED_FOR_DRAFT",
+    }).status_code == 400
 
     # Approving prospect never authorizes sending
     rev = client.post(f"/api/control-room/prospects/{pid}/review", json={"review_status": "APPROVED_FOR_DRAFT"})
@@ -538,7 +549,7 @@ def test_control_room_full_flow_and_held_candidate(tmp_path, loopback, monkeypat
     assert digest(artifact) == batch.json()["reviewed_sha256"]
     item = decode(artifact)["messages"][0]
     payload = b64decode(item["payload_b64"])
-    assert f"Reply-To: {ACCOUNT}".encode() in payload
+    assert f"Reply-To: {alias}".encode() in payload
     inspection, _ = capture(op_store, loopback)
     review = reconcile.review(op_store, inspection)
     assert apply(op_store, review, approval(op_store, review)) == "clean"
@@ -553,7 +564,7 @@ def test_control_room_full_flow_and_held_candidate(tmp_path, loopback, monkeypat
 
     mid = item["identity"]["id"]
     reply = EmailMessage(policy=SMTP)
-    reply["From"], reply["To"] = recipient, ACCOUNT
+    reply["From"], reply["To"] = recipient, alias
     reply["Subject"], reply["Message-ID"] = "Re: Quick website idea", "<reply@example.test>"
     reply["In-Reply-To"] = f"<{mid}>"
     reply.set_content("Please unsubscribe.")
