@@ -355,7 +355,39 @@ def create_control_room_router(
             return lm_adapter_factory(ws.get_settings())
         return LocalLMAdapter.from_settings(ws.get_settings())
 
-    # ── 1. Overview ────────────────────────────────────────────────────────────
+    # ── 1. Overview & Health ───────────────────────────────────────────────────
+
+    @router.get("/health")
+    async def health() -> Dict[str, Any]:
+        ws = _ws()
+        settings = ws.get_settings()
+        def _sv(k: str, d: str = "") -> str:
+            return settings[k]["value"] if k in settings else d
+        op = _read_operational_snapshot(_op_path())
+        sched = op["status"] or {}
+        return {
+            "ok": True,
+            "production_enabled": False,
+            "campaign": ws.campaign_capacity_status(),
+            "discovery": {
+                "last_run_utc": _sv("discovery.last_run_utc"),
+                "last_status": _sv("discovery.last_status", "idle"),
+                "query_cursor": int(_sv("discovery.query_cursor", "0") or 0),
+                "daily_acquisition_target": int(_sv("target.daily_acquisition_target", "30") or 30),
+            },
+            "inbox_monitor": {
+                "last_poll_utc": _sv("inbox.last_poll_utc"),
+                "last_status": _sv("inbox.last_status", "idle"),
+                "poll_since_date": _sv("inbox.poll_since_date"),
+                "last_summary": json.loads(_sv("inbox.last_summary_json", "{}") or "{}"),
+            },
+            "operational": {
+                "mode": sched.get("mode"),
+                "stopped": sched.get("stopped", True),
+                "state": sched.get("state", "unconfigured"),
+                "open_quarantines": [q["id"] for q in op["quarantines"] if not q.get("resolution")],
+            },
+        }
 
     @router.get("/overview")
     async def overview() -> Dict[str, Any]:
@@ -367,9 +399,23 @@ def create_control_room_router(
         errors = ws.list_activity(limit=10, level="warning")
         sched = op["status"] or {}
         open_q = [q["id"] for q in op["quarantines"] if not q.get("resolution")]
+        settings = ws.get_settings()
+        def _sv(k: str, d: str = "") -> str:
+            return settings[k]["value"] if k in settings else d
         return {
             "production_enabled": False,
             "campaign": ws.campaign_capacity_status(),
+            "discovery": {
+                "last_run_utc": _sv("discovery.last_run_utc"),
+                "last_status": _sv("discovery.last_status", "idle"),
+                "query_cursor": int(_sv("discovery.query_cursor", "0") or 0),
+                "daily_acquisition_target": int(_sv("target.daily_acquisition_target", "30") or 30),
+            },
+            "inbox_monitor": {
+                "last_poll_utc": _sv("inbox.last_poll_utc"),
+                "last_status": _sv("inbox.last_status", "idle"),
+                "poll_since_date": _sv("inbox.poll_since_date"),
+            },
             "founder_alerts": ws.list_founder_alerts(limit=10),
             "workspace": counts,
             "operational": {

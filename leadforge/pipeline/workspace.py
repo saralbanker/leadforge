@@ -111,9 +111,41 @@ DEFAULT_SETTINGS: Dict[str, Dict[str, str]] = {
         "value": "Industrial Boilers,Industrial Valves,CNC Machining & Precision Components,Chemical Manufacturers,Fabrication Works,Plastic Manufacturers",
         "description": "Comma-separated target manufacturing categories for permitted public-search discovery.",
     },
+    "target.daily_acquisition_target": {
+        "value": "30",
+        "description": "Target newly qualified prospects per working day (acquisition only; not sending authorization).",
+    },
     "target.allow_indiamart_scraping": {
         "value": "false",
         "description": "Keep false unless written permission is obtained from IndiaMART.",
+    },
+    "discovery.query_cursor": {
+        "value": "0",
+        "description": "Persistent rotation cursor across permitted public-search cluster/category queries.",
+    },
+    "discovery.last_run_utc": {
+        "value": "",
+        "description": "Timestamp of the most recent autonomous discovery cycle.",
+    },
+    "discovery.last_status": {
+        "value": "idle",
+        "description": "Outcome status of the most recent autonomous discovery cycle.",
+    },
+    "inbox.poll_since_date": {
+        "value": "",
+        "description": "IST start date bounding continuous read-only inbox monitoring to current-campaign traffic.",
+    },
+    "inbox.last_poll_utc": {
+        "value": "",
+        "description": "Timestamp of the most recent inbox monitor poll.",
+    },
+    "inbox.last_status": {
+        "value": "idle",
+        "description": "Outcome status of the most recent inbox monitor poll.",
+    },
+    "inbox.last_summary_json": {
+        "value": "{}",
+        "description": "Sanitized JSON counts from the most recent inbox monitor poll.",
     },
     "target.include_uncertain_geo": {
         "value": "true",

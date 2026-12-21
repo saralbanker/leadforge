@@ -29,6 +29,7 @@ from leadforge.operational.provider import preflight_smtp_auth
 from leadforge.operational.store import OperationalStore
 from leadforge.operational.synthetic import digest, write_artifact
 
+from .autonomous_discovery import run_autonomous_cycle
 from .discovery import load_exclusions, run_official_site_pipeline
 from .drafting import LocalLMAdapter, generate_draft
 from .responses import apply_response_event
@@ -211,6 +212,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     prep_cmd.add_argument("--send-date")
     prep_cmd.add_argument("--output", required=True)
 
+    auto_cmd = sub.add_parser("discover-auto", help="Autonomous public-search discovery -> enrich -> Qwen3 -> draft cycle")
+    auto_cmd.add_argument("--batch-target", type=int, default=6)
+    auto_cmd.add_argument("--max-queries", type=int, default=4)
+    auto_cmd.add_argument("--query-delay", type=float, default=2.0)
+    auto_cmd.add_argument("--no-lm", action="store_true")
+    auto_cmd.add_argument("--no-mx", action="store_true")
+    auto_cmd.add_argument("--metrics-path")
+
     _ = cap_cmd
     args = parser.parse_args(argv)
     ws = WorkspaceStore(args.workspace_db)
@@ -250,6 +259,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(json.dumps(result, indent=2))
         return 0
+
+    if args.command == "discover-auto":
+        result = asyncio.run(
+            run_autonomous_cycle(
+                ws,
+                batch_target=args.batch_target,
+                max_queries=args.max_queries,
+                query_delay_seconds=args.query_delay,
+                operational_db=args.operational_db,
+                source_db=args.source_db,
+                check_mx=not args.no_mx,
+                use_lm=not args.no_lm,
+                metrics_path=args.metrics_path,
+            )
+        )
+        print(json.dumps(result, indent=2))
+        return 0 if result["status"] in {"ok", "daily_target_reached", "intake_paused"} else 1
 
     if args.command == "prepare-eligible-batch":
         if not args.operational_db or not Path(args.operational_db).exists():
