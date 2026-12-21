@@ -399,6 +399,9 @@ def test_template_and_draft_deterministic_validation():
     assert validate_template("Hi {{company_name}}", "Hello {{unknown_var}}")["valid"] is False
     assert validate_template("Hi {{company_name}}", "No opt out here")["valid"] is False
     assert validate_template("Hi {{company_name}}", "Hello {{company_name}}.\n\n{{opt_out_line}}")["valid"] is True
+    approved_footer = "If you'd prefer not to receive further emails, simply reply and let me know."
+    assert validate_template("A thought about {{company_name}}'s website",
+                             "Your {{product_category}} shows careful engineering.\n\n" + approved_footer)["valid"]
 
     bad_draft = validate_draft(
         recipient_email="not-an-email",

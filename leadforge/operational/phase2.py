@@ -35,6 +35,7 @@ def main(argv=None):
     prepare.add_argument("--campaign", required=True)
     prepare.add_argument("--launch", required=True)
     prepare.add_argument("--daily-cap", type=int, default=scheduler.DEFAULT_CAP)
+    prepare.add_argument("--send-date", help="proposed IST business date (YYYY-MM-DD)")
     prepare.add_argument("--output", required=True)
     launch = commands.add_parser("authorize-batch")
     launch.add_argument("--batch", required=True)
@@ -102,7 +103,8 @@ def main(argv=None):
                                                  daily_cap=args.daily_cap)
         elif args.command == "prepare-batch":
             artifact = scheduler.prepare(store, draft_db=args.draft_db, draft_ids=args.draft_id,
-                                         campaign=args.campaign, launch=args.launch, daily_cap=args.daily_cap)
+                                         campaign=args.campaign, launch=args.launch, daily_cap=args.daily_cap,
+                                         send_date=args.send_date)
             write_artifact(args.output, artifact)
             result = {"reviewed_sha256": digest(artifact), "launch": args.launch}
         elif args.command == "authorize-batch":

@@ -102,6 +102,7 @@ class PrepareBatchRequest(BaseModel):
     launch: Optional[str] = None
     draft_ids: List[str]
     daily_cap: int = 5
+    send_date: Optional[str] = None
 
 
 class SuppressRequest(BaseModel):
@@ -712,6 +713,7 @@ def create_control_room_router(
                 campaign=req.campaign,
                 launch=launch_id,
                 daily_cap=req.daily_cap,
+                send_date=req.send_date,
             )
             artifact_sha = op_digest(raw_artifact)
             parsed = op_decode(raw_artifact)

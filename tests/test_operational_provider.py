@@ -653,3 +653,16 @@ def test_gmail_profiles_pin_tls_and_keep_dispatch_on_hold(ready, loopback):
     assert rows(ready.path, "SELECT COUNT(*) FROM attempts") == [(0,)]
     dispatch.dispatch(ready, "launch", *message(), provider=profile)
     server.result(timeout=4)
+
+
+def test_gmail_app_password_is_restricted_to_historical_imap(ready, loopback):
+    profile, _ = loopback("imap", imap_session)
+    gmail = replace(profile, address="8.8.8.8", hostname="imap.gmail.com", port=993,
+                    auth="app_password", ca_file=None)
+    with pytest.raises(Denied, match="Live provider connectivity is disabled"):
+        reconcile.inspect(ready, provider=gmail)
+    with pytest.raises(Denied, match="Live provider connectivity is disabled"):
+        replace(gmail, auth="password")
+    smtp, _ = loopback("smtp", smtp_session)
+    with pytest.raises(Denied, match="Unsupported provider authentication"):
+        replace(smtp, auth="app_password")

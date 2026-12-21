@@ -75,11 +75,14 @@ class Provider:
         except ValueError:
             raise Denied("A numeric loopback provider address is required") from None
         hostname, endpoints = GMAIL_ENDPOINTS[self.protocol]
+        require(self.auth in {"password", "xoauth2"}
+                or (self.protocol == "imap" and self.auth == "app_password"),
+                "Unsupported provider authentication")
         require(getattr(address, "scope_id", None) is None and (address.is_loopback or (
                 address.is_global and self.hostname == hostname and (self.port, self.tls) in endpoints
-                and self.ca_file is None and self.auth == "xoauth2")), "Live provider connectivity is disabled")
+                and self.ca_file is None and self.auth in {"xoauth2", "app_password"})),
+                "Live provider connectivity is disabled")
         account_address(self.login_account)
-        require(self.auth in {"password", "xoauth2"}, "Unsupported provider authentication")
         require(type(self.port) is int and 0 < self.port <= 65535 and type(self.deadlines) is Deadlines
                 and isinstance(self.secret_file, Path) and self.secret_file.is_absolute()
                 and (self.ca_file is None or isinstance(self.ca_file, Path) and self.ca_file.is_absolute()),

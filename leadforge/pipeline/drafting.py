@@ -30,6 +30,7 @@ ALLOWED_PLACEHOLDERS = frozenset({
     "city",
     "area",
     "category",
+    "product_category",
     "product_focus",
     "opening_line",
     "sender_name",
@@ -45,6 +46,7 @@ _INJECTION_LEAK_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMBER_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?%?\b")
+_REPLY_OPT_OUT_RE = re.compile(r"\bnot to receive further emails,\s*(?:simply\s+)?reply\b", re.IGNORECASE)
 _PAID_HOST_RE = re.compile(
     r"(api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|api\.cohere\.ai|api\.groq\.com|api\.together\.xyz)",
     re.IGNORECASE,
@@ -386,8 +388,9 @@ def validate_template(subject_template: str, body_template: str) -> Dict[str, An
     unknown = sorted(found - ALLOWED_PLACEHOLDERS)
     if unknown:
         errors.append(f"Unknown template placeholder(s): {', '.join(unknown)}")
-    if "opt_out_line" not in found and "unsubscribe" not in (body_template or "").lower():
-        errors.append("Template must include {{opt_out_line}} or explicit unsubscribe wording")
+    if ("opt_out_line" not in found and "unsubscribe" not in (body_template or "").lower()
+            and not _REPLY_OPT_OUT_RE.search(body_template or "")):
+        errors.append("Template must include {{opt_out_line}} or explicit opt-out wording")
     if "company_name" not in found:
         warnings.append("Template does not include {{company_name}}")
     return {
@@ -603,6 +606,7 @@ def generate_draft(
         "city": evidence["city"] or "Ahmedabad",
         "area": evidence["area"] or evidence["city"] or "Ahmedabad",
         "category": evidence["category"] or "manufacturing",
+        "product_category": product_focus,
         "product_focus": product_focus,
         "opening_line": opening_line,
         "sender_name": _sval("outreach.sender_name", "Saral Banker"),

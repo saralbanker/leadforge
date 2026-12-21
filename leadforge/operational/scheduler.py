@@ -4,7 +4,7 @@ from base64 import b64decode, b64encode
 from contextlib import closing, nullcontext
 import csv
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.message import EmailMessage
 from email.policy import SMTP
 from email.utils import format_datetime
@@ -46,7 +46,7 @@ def register_campaign(store, *, campaign_id, sender, frozen_list, template, dail
             "template_sha256": digest(template)}
 
 
-def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap):
+def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_date=None):
     """Read selected approved drafts as input and serialize a private review artifact."""
     require(1 <= len(draft_ids) <= daily_cap <= MAX_CAP and len(set(draft_ids)) == len(draft_ids),
             "Choose distinct approved draft IDs within the requested cap")
@@ -61,6 +61,11 @@ def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap):
             "SELECT business, recipient FROM campaign_members WHERE campaign=?", (campaign,)
         )))
     now = datetime.fromtimestamp(persistence._now(), timezone.utc)
+    today = now.astimezone(IST).date()
+    batch_date = today if send_date is None else date.fromisoformat(send_date)
+    if send_date is not None:
+        require(batch_date >= today and batch_date.weekday() < 5,
+                "Proposed send date must be an upcoming IST weekday")
     messages = []
     with closing(connect(draft_db, readonly=True)) as drafts:
         drafts.execute("BEGIN")
@@ -86,7 +91,7 @@ def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap):
             _validated_wire_payload(identity, payload, synthetic=False)
             messages.append(dict(identity=asdict(identity), payload_b64=b64encode(payload).decode(), draft_ref=draft_id))
     return encode(dict(format="leadforge-first-touch-batch-v1", campaign=campaign, launch=launch,
-                       date=now.astimezone(IST).date().isoformat(), daily_cap=daily_cap, messages=messages))
+                       date=batch_date.isoformat(), daily_cap=daily_cap, messages=messages))
 
 
 def authorize(store, raw, *, reviewed_sha256, expected_revision, decision):

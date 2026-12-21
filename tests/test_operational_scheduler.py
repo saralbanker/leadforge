@@ -61,6 +61,25 @@ def authorize(store, output):
                  "--decision", "Reviewed exact wire bytes"])
 
 
+def test_future_review_date_does_not_authorize_early(scheduled, tmp_path):
+    store, clock, original = scheduled
+    draft_db = tmp_path / "drafts.db"
+    proposed = tmp_path / "tomorrow.json"
+    args = ["--db", str(store.path), "prepare-batch", "--campaign", "pilot", "--launch", "future",
+            "--draft-db", str(draft_db), "--draft-id", "draft-1", "--output", str(proposed)]
+    assert main(args + ["--send-date", "2026-12-22"]) == 0
+    assert decode(proposed.read_bytes())["date"] == "2026-12-22"
+    assert decode(original.read_bytes())["date"] == "2026-12-21"
+    with pytest.raises(SystemExit, match="2"):
+        authorize(store, proposed)
+    assert scheduler.status(store)["launch"] is None
+    with pytest.raises(SystemExit, match="2"):
+        main(args + ["--send-date", "2026-12-26"])
+    clock[0] += 2 * 86400
+    with pytest.raises(SystemExit, match="2"):
+        main(args + ["--send-date", "2026-12-22"])
+
+
 def test_scheduler_cli_pacing_and_restart(scheduled, loopback, tmp_path):  # noqa: F811
     store, clock, output = scheduled
     assert authorize(store, output) == 0
