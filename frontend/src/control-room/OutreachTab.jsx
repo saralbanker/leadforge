@@ -92,6 +92,15 @@ export default function OutreachTab({ apiBase, onChanged }) {
     }
   };
 
+  const downloadBatch = () => {
+    const url = URL.createObjectURL(new Blob([prepared.artifact], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'leadforge-batch.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   if (loading && !data) return <div style={{ padding: '1.5rem' }}><LoadingSpinner label="Loading Loop 1 operational status…" /></div>;
 
   const sched = data?.status || {};
@@ -176,12 +185,14 @@ export default function OutreachTab({ apiBase, onChanged }) {
           <div style={{ marginTop: '1rem', padding: '0.85rem', borderRadius: 8, background: 'rgba(20,184,166,0.08)', border: '1px solid rgba(20,184,166,0.25)', fontSize: '0.8rem' }}>
             <div><strong>Batch Prepared (NOT authorized to send)</strong></div>
             <div>Launch: {prepared.launch} • Digest: <code>{prepared.reviewed_sha256}</code></div>
+            <button className="btn-secondary" onClick={downloadBatch}>Download batch JSON</button>
           </div>
         )}
       </section>
 
       <section className="panel">
         <h2 className="panel-title">Attempts & Dispatch History</h2>
+        {data?.counts && <p>{data.counts.attempts} recorded attempts · {data.counts.acceptances} SMTP acceptances</p>}
         {(!data?.attempts || data.attempts.length === 0) ? (
           <EmptyState icon={Clock} message="No attempts recorded in the operational store." />
         ) : (

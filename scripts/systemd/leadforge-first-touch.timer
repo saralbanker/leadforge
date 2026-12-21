@@ -1,0 +1,11 @@
+[Unit]
+Description=LeadForge business-window first-touch scheduler rehearsal
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 10..16:*:00 Asia/Kolkata
+AccuracySec=1s
+Persistent=no
+Unit=leadforge-first-touch.service
+
+[Install]
+WantedBy=timers.target

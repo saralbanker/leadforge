@@ -36,6 +36,9 @@ def _validated_wire_payload(approved, payload, *, synthetic):
     require(message_id(mail) == approved.id and (not synthetic or approved.id.endswith('.test'))
             and address_header(mail, 'From', synthetic=synthetic) == approved.sender
             and address_header(mail, 'To', synthetic=synthetic) == approved.recipient
+            and header(mail, 'Sender', optional=True) is None
+            and (header(mail, 'Reply-To', optional=True) is None
+                 or address_header(mail, 'Reply-To', synthetic=synthetic) == approved.sender)
             and message_id(mail, 'In-Reply-To', optional=True) == approved.in_reply_to
             and str(header(mail, 'Subject')) == approved.subject and digest(body) == approved.body_sha256
             and digest(payload) == approved.payload_sha256, 'Outbound bytes differ from approved identity')

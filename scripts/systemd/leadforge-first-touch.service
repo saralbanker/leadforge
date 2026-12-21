@@ -1,0 +1,12 @@
+[Unit]
+Description=LeadForge first-touch scheduler rehearsal
+ConditionPathExists=%h/.config/leadforge/sandbox-smtp.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/leadforge/engine
+EnvironmentFile=%h/.config/leadforge/control-room.env
+Environment=LEADFORGE_STRICT_OFFLINE=1
+ExecStart=%h/.local/share/leadforge/engine/.venv/bin/python -m leadforge.operational.phase2 --db ${LEADFORGE_OPERATIONAL_DB} tick --provider-config %h/.config/leadforge/sandbox-smtp.json
+UMask=0077
+NoNewPrivileges=yes

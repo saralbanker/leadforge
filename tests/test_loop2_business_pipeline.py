@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from base64 import b64decode
+from datetime import datetime
+from email.message import EmailMessage
+from email.policy import SMTP
 import json
 import sqlite3
 from pathlib import Path
@@ -18,7 +22,7 @@ from leadforge.enrichment.aggregator import (
     MAILBOX_DELIVERABILITY_UNKNOWN,
     MAILBOX_FREEMAIL,
 )
-from leadforge.operational import scheduler
+from leadforge.operational import reconcile, scheduler, store as persistence
 from leadforge.operational.database import connect as op_connect, initialize as op_init, schema_inputs
 from leadforge.operational.store import OperationalStore
 from leadforge.pipeline import (
@@ -34,6 +38,11 @@ from leadforge.pipeline import (
     validate_draft,
     validate_template,
 )
+
+
+from test_operational_phase2 import apply, approval, dsn, tls  # noqa: F401
+from test_operational_provider import ACCOUNT, FOLDERS, capture, loopback, smtp_session  # noqa: F401
+from leadforge.operational.synthetic import decode, digest
 
 
 INDIAMART_HTML = """
@@ -413,9 +422,11 @@ def test_template_and_draft_deterministic_validation():
 # ── Phase 3: Control Room API + Loop 1 SQLite Integration ─────────────────────
 
 
-def test_control_room_full_flow_and_held_candidate(tmp_path):
+def test_control_room_full_flow_and_held_candidate(tmp_path, loopback, monkeypatch):  # noqa: F811
+    now = int(datetime(2026, 12, 21, 10, 0, tzinfo=persistence.IST).timestamp())
+    monkeypatch.setattr(persistence, "_now", lambda: now)
     src_db = _make_lean_source_db(tmp_path / "src.db")
-    op_store = _make_sandbox_op(tmp_path, register_campaign=True)
+    op_store = _make_sandbox_op(tmp_path)
     ws_path = tmp_path / "ws.db"
 
     class StubLM:
@@ -425,7 +436,7 @@ def test_control_room_full_flow_and_held_candidate(tmp_path):
             return {
                 "ok": True,
                 "status": "lm_ok",
-                "opening_line": f"I noticed {evidence['company_name']} in {evidence['city']} focuses on CNC machining.",
+                "opening_line": "Industrial Steam Boilers",
                 "product_focus": "CNC machining",
                 "raw_output": "{}",
                 "error": None,
@@ -438,6 +449,11 @@ def test_control_room_full_flow_and_held_candidate(tmp_path):
             operational_db=op_store.path,
             source_db=src_db,
             lm_adapter_factory=lambda _s: StubLM(),
+            http_client_factory=lambda: _mock_http_client({
+                "https://dir.indiamart.com/ahmedabad/industrial-boilers.html": (200, INDIAMART_HTML),
+                "https://apexboilers.example": (200, WEBSITE_HTML),
+                "https://apexboilers.example/contact-us": (200, CONTACT_HTML),
+            }),
         )
     )
     client = TestClient(app)
@@ -455,9 +471,20 @@ def test_control_room_full_flow_and_held_candidate(tmp_path):
     assert imp.json()["excluded_flagged"] == 1
     assert imp.json()["authorizes_sending"] is False
 
-    prospects = client.get("/api/control-room/prospects?search=Karan").json()["items"]
+    discovery = client.post("/api/control-room/prospects/discover", json={
+        "city": "Ahmedabad", "category": "Industrial Boilers", "check_mx": False,
+    })
+    assert discovery.status_code == 200
+    prospects = client.get("/api/control-room/prospects?search=Apex").json()["items"]
     assert len(prospects) == 1
     pid = prospects[0]["id"]
+    recipient = prospects[0]["contact_email"]
+    assert recipient == "sales@apexboilers.example"
+    scheduler.register_campaign(
+        op_store, campaign_id="ahmedabad-t1", sender=ACCOUNT,
+        frozen_list=f"business_id,email\n{prospects[0]['business_id']},{recipient}\n".encode(),
+        template=b"Orvion template v1", daily_cap=5,
+    )
 
     # Approving prospect never authorizes sending
     rev = client.post(f"/api/control-room/prospects/{pid}/review", json={"review_status": "APPROVED_FOR_DRAFT"})
@@ -474,12 +501,13 @@ def test_control_room_full_flow_and_held_candidate(tmp_path):
     draft = gen.json()["draft"]
     assert draft["generation_mode"] == "lm_grounded"
     assert draft["validation_valid"] is True
+    assert draft["evidence"]["selected_observation"]["source_url"] == "https://apexboilers.example"
     assert gen.json()["authorizes_sending"] is False
 
     # Manual edit preserved & resets approval
     edited = client.put(
         f"/api/control-room/drafts/{draft['id']}",
-        json={"subject": "Quick website idea for Karan", "body": draft["body"].replace("10-minute", "5-minute")},
+        json={"subject": "Quick website idea for Apex", "body": draft["body"].replace("10-minute", "5-minute")},
     )
     assert edited.status_code == 200
     assert edited.json()["draft"]["manual_edited"] is True
@@ -505,20 +533,42 @@ def test_control_room_full_flow_and_held_candidate(tmp_path):
         assert client.put(f"/api/control-room/settings/{bad_key}", json={"value": "x"}).status_code == 400
     assert client.put("/api/control-room/settings/target.city", json={"value": "Ahmedabad"}).status_code == 200
 
-    # STOP and Resume in sandbox work, Inbox suppression works
+    # Pass the exact Control Room artifact across the provider and reconciliation boundaries.
+    artifact = batch.json()["artifact"].encode()
+    assert digest(artifact) == batch.json()["reviewed_sha256"]
+    item = decode(artifact)["messages"][0]
+    payload = b64decode(item["payload_b64"])
+    assert f"Reply-To: {ACCOUNT}".encode() in payload
+    inspection, _ = capture(op_store, loopback)
+    review = reconcile.review(op_store, inspection)
+    assert apply(op_store, review, approval(op_store, review)) == "clean"
     assert client.post("/api/control-room/outreach/resume", json={"decision": "sandbox test"}).status_code == 200
+    scheduler.authorize(op_store, artifact, reviewed_sha256=digest(artifact),
+                        expected_revision=op_store.status()["revision"], decision="Reviewed fixture")
+    profile, server = loopback("smtp", smtp_session)
+    assert scheduler.tick(op_store, profile)["dispatch"]["state"] == "accepted"
+    assert server.result(timeout=4)[1] == payload
+    assert scheduler.tick(OperationalStore(op_store.path), profile)["dispatch"] is None
     assert client.post("/api/control-room/outreach/stop", json={"decision": "operator pause"}).status_code == 200
-    assert client.post(
-        "/api/control-room/inbox/suppress",
-        json={"kind": "email", "value": "optout@example.test", "classification": "UNSUBSCRIBE", "evidence": "fixture"},
-    ).status_code == 200
 
-    # Draft approval blocked if later suppressed
-    supp_draft = client.post(
-        "/api/control-room/outreach/prepare-batch",
-        json={"campaign": "ahmedabad-t1", "draft_ids": [draft["id"]], "daily_cap": 5},
-    )
-    assert supp_draft.status_code == 200  # prepare only creates unsigned review artifact
+    mid = item["identity"]["id"]
+    reply = EmailMessage(policy=SMTP)
+    reply["From"], reply["To"] = recipient, ACCOUNT
+    reply["Subject"], reply["Message-ID"] = "Re: Quick website idea", "<reply@example.test>"
+    reply["In-Reply-To"] = f"<{mid}>"
+    reply.set_content("Please unsubscribe.")
+    messages = {
+        FOLDERS["sent"]: {1: (now, payload)},
+        FOLDERS["inbox"]: {1: (now, reply.as_bytes()), 2: (now, dsn(mid, recipient=recipient))},
+    }
+    for _ in range(2):
+        inspection, _ = capture(op_store, loopback, messages=messages)
+        review = reconcile.review(op_store, inspection)
+        assert apply(op_store, review, approval(op_store, review)) == "clean"
+    inbox = client.get("/api/control-room/inbox").json()
+    assert inbox["counts"] == {"attempts": 1, "acceptances": 1, "bounces": 1, "replies": 1}
+    assert [event["event_type"] for event in inbox["opt_outs"]] == ["UNSUBSCRIBE"]
+    assert {row["classification"] for row in inbox["suppressions"]} == {"UNSUBSCRIBE", "HARD_BOUNCE_5XX"}
 
     # Held production candidate refuses resume & suppression writes
     cand_db = _make_candidate_op(tmp_path)

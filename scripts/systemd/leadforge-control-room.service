@@ -1,0 +1,15 @@
+[Unit]
+Description=LeadForge local Control Room
+ConditionPathExists=%h/.local/share/leadforge/engine/frontend/dist/index.html
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/leadforge/engine
+EnvironmentFile=%h/.config/leadforge/control-room.env
+ExecStart=%h/.local/share/leadforge/engine/.venv/bin/python -m uvicorn leadforge.control_room_server:app --host 127.0.0.1 --port 8000
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

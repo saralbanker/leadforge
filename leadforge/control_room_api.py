@@ -176,11 +176,21 @@ def _read_operational_snapshot(op_path: Optional[Path]) -> Dict[str, Any]:
 
     store = OperationalStore(op_path)
     try:
-        sched = scheduler.status(store)
         with closing(op_connect(op_path, readonly=True)) as db:
             op_require_schema(db)
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
+            db.execute("BEGIN")
+            sched = scheduler.status(store, connection=db)
+            counts = dict(db.execute("""
+                SELECT 'attempts', COUNT(*) FROM attempts
+                UNION ALL SELECT 'acceptances', COUNT(*) FROM acceptances
+                UNION ALL SELECT 'bounces', COUNT(DISTINCT matched_message_id) FROM mailbox_events
+                    WHERE event_type='DSN_FAILED' AND matched_message_id<>''
+                UNION ALL SELECT 'replies', COUNT(*) FROM mailbox_events
+                    WHERE event_type IN ('HUMAN_REPLY','NEGATIVE_REPLY','UNSUBSCRIBE')
+                       AND matched_message_id<>''
+            """).fetchall())
             campaigns = [
                 dict(r)
                 for r in db.execute(
@@ -257,6 +267,7 @@ def _read_operational_snapshot(op_path: Optional[Path]) -> Dict[str, Any]:
             "configured": True,
             "error": None,
             "status": sched,
+            "counts": counts,
             "campaigns": campaigns,
             "history": launches,
             "attempts": attempts,
@@ -709,6 +720,7 @@ def create_control_room_router(
                 "campaign": req.campaign,
                 "reviewed_sha256": artifact_sha,
                 "message_count": len(parsed["messages"]),
+                "artifact": raw_artifact.decode("utf-8"),
                 "messages": [
                     {
                         "draft_ref": m["draft_ref"],
@@ -757,8 +769,8 @@ def create_control_room_router(
     async def inbox() -> Dict[str, Any]:
         op = _read_operational_snapshot(_op_path())
         events = op["mailbox_events"]
-        replies = [e for e in events if "REPLY" in str(e.get("event_type") or "").upper()]
-        bounces = [e for e in events if "BOUNCE" in str(e.get("event_type") or "").upper() or "DSN" in str(e.get("event_type") or "").upper()]
+        replies = [e for e in events if e["event_type"] in {"HUMAN_REPLY", "NEGATIVE_REPLY", "UNSUBSCRIBE"}]
+        bounces = [e for e in events if e["event_type"] == "DSN_FAILED"]
         opt_outs = [e for e in events if "UNSUB" in str(e.get("event_type") or "").upper() or "OPT" in str(e.get("event_type") or "").upper()]
         opportunities = [
             e for e in events
@@ -769,6 +781,7 @@ def create_control_room_router(
             "configured": op["configured"],
             "error": op["error"],
             "mode": (op["status"] or {}).get("mode"),
+            "counts": op.get("counts"),
             "replies": replies,
             "bounces": bounces,
             "opt_outs": opt_outs,

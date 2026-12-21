@@ -204,7 +204,7 @@ class OperationalStore:
 
     def finish_reconciliation(self, scan, revision, *, snapshot, snapshot_sha256, coverage, review,
                               quarantines=(), dispositions=None, resolutions=(), adoptions=(),
-                              suppressions=(), sequence_blocks=(), observations=()):
+                              suppressions=(), sequence_blocks=(), observations=(), mailbox_events=()):
         """Publish a reviewed snapshot and its effects using the scan's exact base revision."""
         require(type(snapshot) is bytes and snapshot and sha256(snapshot).hexdigest() == snapshot_sha256
                 and review.strip(), "Reviewed snapshot digest mismatch or missing approval")
@@ -218,11 +218,14 @@ class OperationalStore:
             "resolutions": list(resolutions), "suppressions": list(suppressions),
             "sequence_blocks": list(sequence_blocks), "adoptions": list(adoptions),
         }
+        if mailbox_events:
+            effects["mailbox_events"] = list(mailbox_events)
         if scan.startswith("phase2-"):
             reviewed = json.loads(snapshot)
             require(reviewed["format"] == "leadforge-review-v1" and reviewed["coverage"] == coverage
                     and reviewed["inspection"]["base_revision"] == revision - 2
-                    and canonical_json(reviewed["effects"]) == canonical_json({**effects, "observations": observations}),
+                    and canonical_json({key: value for key, value in reviewed["effects"].items()
+                                        if key != "mailbox_events" or value}) == canonical_json({**effects, "observations": observations}),
                     "Apply effects differ from the approved proposal")
             mailbox = reviewed["inspection"]["mailbox"]
             evidence["account"] = mailbox["account"]
@@ -261,7 +264,7 @@ class OperationalStore:
             complete = all(coverage.values())
             if not complete:
                 require(not any(effects[k] for k in ("dispositions", "resolutions", "suppressions",
-                                                     "sequence_blocks", "adoptions")),
+                                                     "sequence_blocks", "adoptions")) and not mailbox_events,
                         "Incomplete scan cannot apply evidence dispositions")
             for key, proof in dispositions.items():
                 require(proof.strip(), "Quarantine disposition evidence required")
@@ -289,6 +292,15 @@ class OperationalStore:
                 require(proof.strip(), "Sequence block evidence required")
                 db.execute("INSERT OR IGNORE INTO sequence_blocks VALUES (?,?,?,?)",
                            (campaign, business, recipient, proof))
+            for event in mailbox_events:
+                db.execute(
+                    """INSERT INTO mailbox_events (
+                       event_id,ts_utc,event_type,business_id,recipient,matched_message_id,matched_by,
+                       dsn_action,dsn_status,subject,note)
+                       VALUES (:event_id,strftime('%Y-%m-%dT%H:%M:%SZ',:timestamp,'unixepoch'),
+                       :event_type,:business_id,:recipient,:matched_message_id,'message_id',
+                       :dsn_action,:dsn_status,:subject,:note) ON CONFLICT(event_id) DO NOTHING""", event,
+                )
             blocked = db.execute("SELECT 1 FROM quarantine WHERE resolution IS NULL LIMIT 1").fetchone()
             unresolved = db.execute(
                 "SELECT 1 FROM attempts WHERE state IN ('reserved','armed','ambiguous','quarantined') LIMIT 1"

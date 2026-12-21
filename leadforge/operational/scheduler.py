@@ -1,7 +1,7 @@
 """One first-touch scheduler backed by reviewed SQLite launch events."""
 
 from base64 import b64decode, b64encode
-from contextlib import closing
+from contextlib import closing, nullcontext
 import csv
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -52,10 +52,14 @@ def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap):
             "Choose distinct approved draft IDs within the requested cap")
     with closing(connect(store.path, readonly=True)) as db:
         require_schema(db)
-        policy = db.execute("""SELECT c.sender, s.template_sha256 FROM campaigns c
+        policy = db.execute("""SELECT c.sender, c.daily_cap, s.template_sha256 FROM campaigns c
                                JOIN campaign_steps s ON s.campaign=c.id AND s.step=1 WHERE c.id=?""",
                             (campaign,)).fetchone()
         require(policy, "Unknown frozen campaign")
+        require(daily_cap <= policy["daily_cap"], "Requested cap exceeds frozen campaign cap")
+        members = set(map(tuple, db.execute(
+            "SELECT business, recipient FROM campaign_members WHERE campaign=?", (campaign,)
+        )))
     now = datetime.fromtimestamp(persistence._now(), timezone.utc)
     messages = []
     with closing(connect(draft_db, readonly=True)) as drafts:
@@ -67,10 +71,13 @@ def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap):
                                    (draft_id,)).fetchone()
             require(draft and draft["subject"].strip() and draft["body"].strip(),
                     "Selected draft is missing, already sent or lacks approved copy")
+            require((draft["business_id"], draft["recipient_email"]) in members,
+                    "Selected draft does not match the frozen business and recipient")
             sender = policy["sender"]
             mid = f"{uuid4().hex}@{sender.rsplit('@', 1)[1]}"
             mail = EmailMessage(policy=SMTP)
             mail["From"], mail["To"], mail["Subject"] = sender, draft["recipient_email"], draft["subject"]
+            mail["Reply-To"] = sender
             mail["Message-ID"], mail["Date"] = f"<{mid}>", format_datetime(now)
             mail.set_content(draft["body"], cte="quoted-printable")
             payload = mail.as_bytes()
@@ -113,13 +120,15 @@ def authorize(store, raw, *, reviewed_sha256, expected_revision, decision):
     return {"launch": launch.id, "reviewed_sha256": reviewed_sha256}
 
 
-def _snapshot(store):
+def _snapshot(store, connection=None):
     now = persistence._now()
     local = datetime.fromtimestamp(now, IST)
     midnight = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-    with closing(connect(store.path, readonly=True)) as db:
-        require_schema(db)
-        db.execute("BEGIN")
+    with (nullcontext(connection) if connection is not None
+          else closing(connect(store.path, readonly=True))) as db:
+        if connection is None:
+            require_schema(db)
+            db.execute("BEGIN")
         control = db.execute("SELECT * FROM control WHERE id=1").fetchone()
         reconciliation = db.execute("SELECT status, completed_at FROM reconciliations WHERE id=?",
                                     (control["current_reconciliation"],)).fetchone()
@@ -182,8 +191,8 @@ def _snapshot(store):
         return result, next_item
 
 
-def status(store):
-    return _snapshot(store)[0]
+def status(store, *, connection=None):
+    return _snapshot(store, connection)[0]
 
 
 def tick(store, provider):

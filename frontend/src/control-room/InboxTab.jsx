@@ -87,8 +87,8 @@ export default function InboxTab({ apiBase, onChanged }) {
           <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
             {[
               ['events', `All (${data?.all_events?.length || 0})`],
-              ['replies', `Replies (${data?.replies?.length || 0})`],
-              ['bounces', `Bounces (${data?.bounces?.length || 0})`],
+              ['replies', `Replies (${data?.counts?.replies || 0})`],
+              ['bounces', `Bounces (${data?.counts?.bounces || 0})`],
               ['opt_outs', `Opt-outs (${data?.opt_outs?.length || 0})`],
               ['opportunities', `Opportunities (${data?.opportunities?.length || 0})`],
             ].map(([id, label]) => (

@@ -247,7 +247,7 @@ class _Review:
             SELECT id, detail, source FROM quarantine WHERE resolution IS NULL ORDER BY id
         ''')}
         self.effects = dict(observations=[], quarantines=[], dispositions={}, resolutions=[], adoptions=[],
-                            suppressions=[], sequence_blocks=[])
+                            suppressions=[], sequence_blocks=[], mailbox_events=[])
 
     def quarantine(self, item, reason, **facts):
         self.effects['quarantines'].append((item.key, str(reason), _evidence(item, **facts)))
@@ -305,12 +305,23 @@ class _Review:
         if item.key in self.open_quarantine:
             self.effects['dispositions'][item.key] = proof
 
+    def record_inbound(self, item, mail, mid, identity, category, *, action='', status=''):
+        # Use the raw digest to deduplicate identical copies across folders and captures.
+        self.effects['mailbox_events'].append(dict(
+            event_id='operational:' + item.evidence['raw_sha256'],
+            timestamp=item.evidence['internaldate'], event_type=category,
+            business_id=identity['business'] or '', recipient=identity['recipient'],
+            matched_message_id=mid, dsn_action=action, dsn_status=status,
+            subject=str(mail.get('Subject', '')), note=item.key,
+        ))
+
     def inbound(self, item, mail):
         if _is_dsn(mail):
             mid, identity, action, status = _dsn_effect(mail, self.accepted, self.sent_proofs, synthetic=self.synthetic)
             recipient = identity['recipient']
             proof = _evidence(item, original_message_id=mid, recipient=recipient, action=action, status=status,
                               sent_source=self.sent_proofs[mid], accepted_source=identity['acceptance_evidence'])
+            self.record_inbound(item, mail, mid, identity, f'DSN_{action.upper()}', action=action, status=status)
             if action == 'failed' and status.startswith('5.'):
                 self.effects['suppressions'].append(('email', recipient, 'HARD_BOUNCE_5XX', proof))
             if identity['campaign'] is not None:
@@ -330,6 +341,7 @@ class _Review:
             verdict = classifier.classify_reply(str(mail.get('Subject', '')), text, mail)
             require(verdict.category != classifier.AMBIGUOUS_REPLY, 'Reply requires evidence review')
             proof = _evidence(item, original_message_id=mid, recipient=sender, verdict=verdict.category)
+            self.record_inbound(item, mail, mid, identity, verdict.category)
             if verdict.category in {classifier.UNSUBSCRIBE, classifier.NEGATIVE_REPLY}:
                 self.effects['suppressions'].append(('email', sender, verdict.category, proof))
             if identity['campaign'] is not None:
@@ -416,7 +428,7 @@ def _plan(db, manifest, captured, deadline):
             except (ValueError, TypeError, LookupError, RecursionError) as exc:
                 plan.quarantine(item, exc)
     if not stable or not all(coverage.values()):
-        for key in ('resolutions', 'adoptions', 'suppressions', 'sequence_blocks'):
+        for key in ('resolutions', 'adoptions', 'suppressions', 'sequence_blocks', 'mailbox_events'):
             plan.effects[key].clear()
         plan.effects['dispositions'].clear()
     resolved = {entry[0] for entry in plan.effects['resolutions']}
