@@ -306,9 +306,15 @@ class _Review:
             self.effects['dispositions'][item.key] = proof
 
     def record_inbound(self, item, mail, mid, identity, category, *, action='', status=''):
-        # Use the raw digest to deduplicate identical copies across folders and captures.
+        inbound_mid = message_id(mail, optional=True)
+        event_id = inbound_mid or 'operational:' + item.evidence['raw_sha256']
+        # Legacy Message-IDs were normalized to lowercase on import.
+        if inbound_mid and self.db.execute(
+                'SELECT 1 FROM mailbox_events WHERE event_id=? AND matched_message_id=?',
+                (inbound_mid.lower(), mid)).fetchone():
+            return
         self.effects['mailbox_events'].append(dict(
-            event_id='operational:' + item.evidence['raw_sha256'],
+            event_id=event_id,
             timestamp=item.evidence['internaldate'], event_type=category,
             business_id=identity['business'] or '', recipient=identity['recipient'],
             matched_message_id=mid, dsn_action=action, dsn_status=status,

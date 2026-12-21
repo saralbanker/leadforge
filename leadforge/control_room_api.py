@@ -187,8 +187,10 @@ def _read_operational_snapshot(op_path: Optional[Path]) -> Dict[str, Any]:
                 UNION ALL SELECT 'acceptances', COUNT(*) FROM acceptances
                 UNION ALL SELECT 'bounces', COUNT(DISTINCT matched_message_id) FROM mailbox_events
                     WHERE event_type='DSN_FAILED' AND matched_message_id<>''
+                       AND NOT EXISTS (SELECT 1 FROM quarantine
+                                       WHERE id='event:' || mailbox_events.event_id AND resolution IS NULL)
                 UNION ALL SELECT 'replies', COUNT(*) FROM mailbox_events
-                    WHERE event_type IN ('HUMAN_REPLY','NEGATIVE_REPLY','UNSUBSCRIBE')
+                    WHERE event_type IN ('REPLY','HUMAN_REPLY','NEGATIVE_REPLY','UNSUBSCRIBE')
                        AND matched_message_id<>''
             """).fetchall())
             campaigns = [
@@ -771,7 +773,7 @@ def create_control_room_router(
     async def inbox() -> Dict[str, Any]:
         op = _read_operational_snapshot(_op_path())
         events = op["mailbox_events"]
-        replies = [e for e in events if e["event_type"] in {"HUMAN_REPLY", "NEGATIVE_REPLY", "UNSUBSCRIBE"}]
+        replies = [e for e in events if e["event_type"] in {"REPLY", "HUMAN_REPLY", "NEGATIVE_REPLY", "UNSUBSCRIBE"}]
         bounces = [e for e in events if e["event_type"] == "DSN_FAILED"]
         opt_outs = [e for e in events if "UNSUB" in str(e.get("event_type") or "").upper() or "OPT" in str(e.get("event_type") or "").upper()]
         opportunities = [
