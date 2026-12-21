@@ -2270,7 +2270,8 @@ async def update_outreach_schedule(req: OutreachScheduleRequest):
     return response
 
 
+# ── Loop 2 Control Room Router (SQLite-backed, non-sending) ──────────────────
+from leadforge.control_room_api import create_control_room_router  # noqa: E402
 
-
-
+app.include_router(create_control_room_router())
 

@@ -1,0 +1,845 @@
+"""Control Room FastAPI router backed by WorkspaceStore + Loop 1 OperationalStore.
+
+Design invariants:
+- Never exposes credentials, tokens, passwords, or secret settings.
+- Template edits, prospect approvals, and draft approvals NEVER authorize sending.
+- Operational actions (STOP, resume, suppress, exclude-prior-contact, prepare-batch)
+  delegate directly to Loop 1's SQLite authority (`leadforge.operational`).
+- Held candidate databases (`mode='candidate'`) are read-only from the UI.
+- Never sends email or activates production scheduling.
+"""
+
+from __future__ import annotations
+
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+from typing import Any, Dict, List, Optional
+from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
+
+from leadforge.config import BASE_DIR
+from leadforge.operational import scheduler
+from leadforge.operational.database import connect as op_connect, require_schema as op_require_schema
+from leadforge.operational.store import Denied, OperationalStore
+from leadforge.operational.synthetic import decode as op_decode, digest as op_digest
+from leadforge.operational.validation import PERMANENT
+from leadforge.pipeline.discovery import (
+    enrich_official_website,
+    load_exclusions,
+    run_discovery_pipeline,
+)
+from leadforge.pipeline.drafting import (
+    ALLOWED_PLACEHOLDERS,
+    LocalLMAdapter,
+    extract_business_evidence,
+    generate_draft,
+    validate_draft,
+    validate_template,
+)
+from leadforge.pipeline.workspace import WorkspaceStore, is_secret_setting_key
+
+
+class ProspectReviewRequest(BaseModel):
+    review_status: str
+    note: str = ""
+
+
+class ImportExistingRequest(BaseModel):
+    source_db: Optional[str] = None
+    limit: int = 500
+
+
+class DiscoverRequest(BaseModel):
+    city: str = "Ahmedabad"
+    category: str = "Industrial Boilers"
+    limit: int = 15
+    enrich_websites: bool = True
+    check_mx: bool = False
+
+
+class TemplateUpdateRequest(BaseModel):
+    name: str
+    category: str = "website_design"
+    subject_template: str
+    body_template: str
+    description: str = ""
+
+
+class GenerateDraftRequest(BaseModel):
+    prospect_id: str
+    template_id: str = "orvion-website-t1"
+    use_lm: bool = True
+
+
+class UpdateDraftRequest(BaseModel):
+    recipient_email: Optional[str] = None
+    subject: str
+    body: str
+    opening_line: Optional[str] = None
+    product_focus: Optional[str] = None
+
+
+class DraftReviewRequest(BaseModel):
+    status: str
+    note: str = ""
+
+
+class SettingUpdateRequest(BaseModel):
+    value: str
+
+
+class StopResumeRequest(BaseModel):
+    decision: str
+
+
+class PrepareBatchRequest(BaseModel):
+    campaign: str
+    launch: Optional[str] = None
+    draft_ids: List[str]
+    daily_cap: int = 5
+
+
+class SuppressRequest(BaseModel):
+    kind: str
+    value: str
+    classification: str
+    evidence: str
+
+
+class PriorContactRequest(BaseModel):
+    recipient: str
+    business: Optional[str] = None
+    evidence: str
+
+
+class LMTestRequest(BaseModel):
+    provider: Optional[str] = None
+    base_url: Optional[str] = None
+    model: Optional[str] = None
+    prospect_id: Optional[str] = None
+
+
+def _default_workspace_path() -> Path:
+    env = os.getenv("LEADFORGE_WORKSPACE_DB", "").strip()
+    if env:
+        return Path(env)
+    return BASE_DIR / "output" / "leadforge_workspace.db"
+
+
+def _default_operational_path() -> Optional[Path]:
+    env = os.getenv("LEADFORGE_OPERATIONAL_DB", "").strip()
+    return Path(env) if env else None
+
+
+def _default_source_path() -> Optional[Path]:
+    env = os.getenv("LEADFORGE_SOURCE_DB", "").strip()
+    return Path(env) if env else None
+
+
+def _read_operational_snapshot(op_path: Optional[Path]) -> Dict[str, Any]:
+    """Read Loop 1 operational SQLite state safely in read-only mode."""
+    if not op_path:
+        return {
+            "configured": False,
+            "error": "No operational SQLite database configured (set LEADFORGE_OPERATIONAL_DB).",
+            "status": None,
+            "campaigns": [],
+            "history": [],
+            "attempts": [],
+            "quarantines": [],
+            "reconciliations": [],
+            "mailbox_events": [],
+            "suppressions": [],
+            "prior_contacts": [],
+            "recent_events": [],
+        }
+    if not op_path.exists():
+        return {
+            "configured": False,
+            "error": f"Operational SQLite database not found: {op_path.name}",
+            "status": None,
+            "campaigns": [],
+            "history": [],
+            "attempts": [],
+            "quarantines": [],
+            "reconciliations": [],
+            "mailbox_events": [],
+            "suppressions": [],
+            "prior_contacts": [],
+            "recent_events": [],
+        }
+
+    store = OperationalStore(op_path)
+    try:
+        sched = scheduler.status(store)
+        with closing(op_connect(op_path, readonly=True)) as db:
+            op_require_schema(db)
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+            campaigns = [
+                dict(r)
+                for r in db.execute(
+                    """SELECT c.id, c.sender, c.daily_cap, c.t1_cap, c.start_minute, c.end_minute,
+                              c.weekdays, c.pacing_seconds, c.max_reconcile_age,
+                              (SELECT COUNT(*) FROM campaign_members cm WHERE cm.campaign=c.id) AS member_count
+                       FROM campaigns c ORDER BY c.id"""
+                ).fetchall()
+            ]
+            launches = [
+                dict(r)
+                for r in db.execute(
+                    """SELECT id, campaign, step, batch, batch_cap, daily_cap, issued_at, expires_at,
+                              launch_epoch, reconciliation, approval, revision
+                       FROM launch_authorizations ORDER BY revision DESC LIMIT 20"""
+                ).fetchall()
+            ]
+            attempts = [
+                dict(r)
+                for r in db.execute(
+                    """SELECT id, message_id, cohort, business, recipient, step, state, started_at, updated_at, historical
+                       FROM attempts ORDER BY updated_at DESC LIMIT 50"""
+                ).fetchall()
+            ]
+            quarantines = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT id, detail, source, resolution, resolved_revision FROM quarantine ORDER BY resolved_revision IS NOT NULL, id"
+                ).fetchall()
+            ]
+            reconciliations = [
+                dict(r)
+                for r in db.execute(
+                    """SELECT id, start_revision, started_at, completed_at, status, snapshot_sha256
+                       FROM reconciliations ORDER BY start_revision DESC LIMIT 10"""
+                ).fetchall()
+            ]
+            suppressions = [
+                dict(r)
+                for r in db.execute(
+                    """SELECT id, kind, value, classification, raw_reason, source, added_utc, detail
+                       FROM permanent_suppressions ORDER BY id DESC LIMIT 200"""
+                ).fetchall()
+            ]
+            prior_contacts = [
+                dict(r)
+                for r in db.execute(
+                    """SELECT id, business_id, recipient, domain, cohort, last_step, last_ts_utc, source
+                       FROM prior_contacts ORDER BY id DESC LIMIT 200"""
+                ).fetchall()
+            ]
+            mailbox_events = []
+            if "mailbox_events" in tables:
+                mailbox_events = [
+                    dict(r)
+                    for r in db.execute(
+                        """SELECT event_id, ts_utc, event_type, business_id, recipient, matched_message_id,
+                                  dsn_action, dsn_status, from_addr, subject, note
+                           FROM mailbox_events ORDER BY ts_utc DESC LIMIT 200"""
+                    ).fetchall()
+                ]
+            recent_events = [
+                {
+                    "revision": r["revision"],
+                    "kind": r["kind"],
+                    "ts": r["ts"],
+                    "details": json.loads(r["details"]) if r["details"] else {},
+                }
+                for r in db.execute(
+                    "SELECT revision, kind, ts, details FROM operational_events ORDER BY revision DESC LIMIT 30"
+                ).fetchall()
+            ]
+        return {
+            "configured": True,
+            "error": None,
+            "status": sched,
+            "campaigns": campaigns,
+            "history": launches,
+            "attempts": attempts,
+            "quarantines": quarantines,
+            "reconciliations": reconciliations,
+            "mailbox_events": mailbox_events,
+            "suppressions": suppressions,
+            "prior_contacts": prior_contacts,
+            "recent_events": recent_events,
+        }
+    except (ValueError, sqlite3.Error, OSError) as exc:
+        return {
+            "configured": True,
+            "error": f"Failed to read operational SQLite store: {exc}",
+            "status": None,
+            "campaigns": [],
+            "history": [],
+            "attempts": [],
+            "quarantines": [],
+            "reconciliations": [],
+            "mailbox_events": [],
+            "suppressions": [],
+            "prior_contacts": [],
+            "recent_events": [],
+        }
+
+
+def create_control_room_router(
+    *,
+    workspace_db: Optional[str | Path] = None,
+    operational_db: Optional[str | Path] = None,
+    source_db: Optional[str | Path] = None,
+    lm_adapter_factory=None,
+    http_client_factory=None,
+) -> APIRouter:
+    """Create the Control Room router with explicit injectable SQLite stores."""
+    router = APIRouter(prefix="/api/control-room", tags=["control-room"])
+
+    def _ws() -> WorkspaceStore:
+        return WorkspaceStore(workspace_db or _default_workspace_path())
+
+    def _op_path() -> Optional[Path]:
+        return Path(operational_db).resolve() if operational_db else _default_operational_path()
+
+    def _src_path() -> Optional[Path]:
+        return Path(source_db).resolve() if source_db else _default_source_path()
+
+    def _lm(ws: WorkspaceStore) -> LocalLMAdapter:
+        if lm_adapter_factory is not None:
+            return lm_adapter_factory(ws.get_settings())
+        return LocalLMAdapter.from_settings(ws.get_settings())
+
+    # ── 1. Overview ────────────────────────────────────────────────────────────
+
+    @router.get("/overview")
+    async def overview() -> Dict[str, Any]:
+        ws = _ws()
+        op = _read_operational_snapshot(_op_path())
+        lm_status = _lm(ws).check_status()
+        counts = ws.summary_counts()
+        recent = ws.list_activity(limit=15)
+        errors = ws.list_activity(limit=10, level="warning")
+        sched = op["status"] or {}
+        open_q = [q["id"] for q in op["quarantines"] if not q.get("resolution")]
+        return {
+            "production_enabled": False,
+            "workspace": counts,
+            "operational": {
+                "configured": op["configured"],
+                "error": op["error"],
+                "mode": sched.get("mode"),
+                "state": sched.get("state", "unconfigured"),
+                "reason": sched.get("reason") or op["error"],
+                "stopped": sched.get("stopped", True),
+                "revision": sched.get("revision"),
+                "launch_epoch": sched.get("launch_epoch"),
+                "daily_cap": sched.get("daily_cap"),
+                "daily_used": sched.get("daily_used", 0),
+                "max_daily_cap": sched.get("max_daily_cap", 30),
+                "pacing_seconds": sched.get("pacing_seconds", 120),
+                "window_ist": sched.get("window_ist", ["10:00", "17:00"]),
+                "days": sched.get("days", ["Mon", "Tue", "Wed", "Thu", "Fri"]),
+                "date_ist": sched.get("date_ist"),
+                "reconciliation": sched.get("reconciliation"),
+                "open_quarantines": open_q,
+                "cmp34_blocking": any("CMP-34" in q.upper() for q in open_q),
+                "unresolved_attempts": sched.get("unresolved_attempts", 0),
+                "next_eligible_at": sched.get("next_eligible_at"),
+                "batch": sched.get("batch"),
+            },
+            "lm": lm_status,
+            "recent_activity": recent,
+            "recent_errors": errors,
+        }
+
+    # ── 2. Prospects (Discovery, Evidence, Review) ─────────────────────────────
+
+    @router.get("/prospects")
+    async def list_prospects(
+        search: str = Query(default=""),
+        review_status: str = Query(default=""),
+        email_category: str = Query(default=""),
+        geo_status: str = Query(default=""),
+        exclusion_status: str = Query(default=""),
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> Dict[str, Any]:
+        ws = _ws()
+        items = ws.list_prospects(
+            search=search,
+            review_status=review_status,
+            email_category=email_category,
+            geo_status=geo_status,
+            exclusion_status=exclusion_status,
+            limit=limit,
+        )
+        return {"items": items, "counts": ws.summary_counts()}
+
+    @router.get("/prospects/{prospect_id}")
+    async def get_prospect(prospect_id: str) -> Dict[str, Any]:
+        ws = _ws()
+        item = ws.get_prospect(prospect_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Prospect not found")
+        item["compact_evidence"] = extract_business_evidence(item)
+        return item
+
+    @router.post("/prospects/{prospect_id}/review")
+    async def review_prospect(prospect_id: str, req: ProspectReviewRequest) -> Dict[str, Any]:
+        ws = _ws()
+        try:
+            updated = ws.set_prospect_review(prospect_id, req.review_status, req.note)
+            return {"prospect": updated, "authorizes_sending": False}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/prospects/import-existing")
+    async def import_existing(req: ImportExistingRequest) -> Dict[str, Any]:
+        ws = _ws()
+        target_src = Path(req.source_db).resolve() if req.source_db else _src_path()
+        if not target_src or not target_src.exists():
+            raise HTTPException(
+                status_code=400,
+                detail="No existing discovery SQLite DB configured or found.",
+            )
+        try:
+            result = ws.import_from_existing_db(
+                target_src,
+                operational_db=_op_path(),
+                limit=max(1, min(req.limit, 1000)),
+            )
+            return {**result, "authorizes_sending": False}
+        except (ValueError, sqlite3.Error, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/prospects/discover")
+    async def discover_prospects(req: DiscoverRequest) -> Dict[str, Any]:
+        ws = _ws()
+        client = http_client_factory() if http_client_factory is not None else None
+        result = await run_discovery_pipeline(
+            ws,
+            city=req.city,
+            category=req.category,
+            limit=max(1, min(req.limit, 50)),
+            enrich_websites=req.enrich_websites,
+            check_mx=req.check_mx,
+            operational_db=_op_path(),
+            source_db=_src_path(),
+            http_client=client,
+        )
+        return {**result, "authorizes_sending": False}
+
+    @router.post("/prospects/{prospect_id}/enrich")
+    async def enrich_prospect(prospect_id: str, check_mx: bool = Query(default=False)) -> Dict[str, Any]:
+        ws = _ws()
+        item = ws.get_prospect(prospect_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Prospect not found")
+        if not item.get("website_url"):
+            raise HTTPException(status_code=400, detail="Prospect has no standalone website URL to enrich")
+        client = http_client_factory() if http_client_factory is not None else None
+        enr = await enrich_official_website(item["website_url"], check_mx=check_mx, client=client)
+        from leadforge.pipeline.discovery import qualify_and_stage_prospect
+        exclusions = load_exclusions(operational_db=_op_path(), source_db=_src_path())
+        existing_keys = ws.find_existing_keys()
+        # Allow enriching this exact existing record without marking it a duplicate
+        existing_keys["business_ids"].discard(item["business_id"])
+        existing_keys["normalized_names"].discard(item["normalized_name"])
+        existing_keys["domains"].discard(item["website_domain"])
+        if item["canonical_phone"]:
+            existing_keys["phones"].discard(item["canonical_phone"])
+        if item["contact_email"]:
+            existing_keys["emails"].discard(item["contact_email"])
+        raw = {
+            **item,
+            "evidence_snippet": "",
+        }
+        updated, _ = qualify_and_stage_prospect(
+            ws, raw, exclusions=exclusions, existing_keys=existing_keys, enrichment=enr
+        )
+        ws.log_activity("enrichment", f"Enriched website for {item['name']}: {enr['status']}")
+        return {"enrichment": enr, "prospect": updated, "authorizes_sending": False}
+
+    # ── 3. Email Studio (Templates, LM Adapter, Drafts) ────────────────────────
+
+    @router.get("/templates")
+    async def list_templates() -> Dict[str, Any]:
+        ws = _ws()
+        items = ws.list_templates()
+        for t in items:
+            t["validation"] = validate_template(t["subject_template"], t["body_template"])
+        return {"items": items, "allowed_placeholders": sorted(ALLOWED_PLACEHOLDERS)}
+
+    @router.put("/templates/{template_id}")
+    async def save_template(template_id: str, req: TemplateUpdateRequest) -> Dict[str, Any]:
+        ws = _ws()
+        check = validate_template(req.subject_template, req.body_template)
+        if not check["valid"]:
+            raise HTTPException(status_code=400, detail="; ".join(check["errors"]))
+        try:
+            saved = ws.upsert_template(
+                template_id=template_id,
+                name=req.name,
+                category=req.category,
+                subject_template=req.subject_template,
+                body_template=req.body_template,
+                description=req.description,
+            )
+            saved["validation"] = check
+            return {"template": saved, "authorizes_sending": False}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.get("/lm/status")
+    async def lm_status() -> Dict[str, Any]:
+        ws = _ws()
+        return _lm(ws).check_status()
+
+    @router.post("/lm/test")
+    async def lm_test(req: LMTestRequest) -> Dict[str, Any]:
+        ws = _ws()
+        settings = ws.get_settings()
+        if lm_adapter_factory is not None:
+            adapter = lm_adapter_factory(settings)
+        else:
+            adapter = LocalLMAdapter(
+                provider=req.provider or (settings.get("lm.provider") or {}).get("value", "ollama"),
+                base_url=req.base_url or (settings.get("lm.base_url") or {}).get("value", "http://127.0.0.1:11434"),
+                model=req.model or (settings.get("lm.model") or {}).get("value", "qwen2.5:3b"),
+            )
+        prospect = ws.get_prospect(req.prospect_id) if req.prospect_id else {
+            "name": "Apex Engineering Works",
+            "city": "Ahmedabad",
+            "area": "Vatva GIDC",
+            "category": "Industrial Valves",
+            "has_website": True,
+            "website_domain": "apexvalves.example",
+            "products": ["Ball valves", "Gate valves"],
+            "evidence": [
+                {
+                    "kind": "website_observation",
+                    "source_url": "https://apexvalves.example",
+                    "snippet": "Manufacturer of industrial ball valves and gate valves in Vatva GIDC, Ahmedabad.",
+                    "evidence_ref": "fixture:sample",
+                }
+            ],
+        }
+        if not prospect:
+            raise HTTPException(status_code=404, detail="Prospect not found")
+        evidence = extract_business_evidence(prospect)
+        return {"evidence": evidence, "result": adapter.generate_observation(evidence)}
+
+    @router.get("/drafts")
+    async def list_drafts(status: str = Query(default="")) -> Dict[str, Any]:
+        ws = _ws()
+        return {"items": ws.list_drafts(status=status), "counts": ws.summary_counts()}
+
+    @router.post("/drafts/generate")
+    async def generate_draft_route(req: GenerateDraftRequest) -> Dict[str, Any]:
+        ws = _ws()
+        prospect = ws.get_prospect(req.prospect_id)
+        if not prospect:
+            raise HTTPException(status_code=404, detail="Prospect not found")
+        template = ws.get_template(req.template_id)
+        if not template:
+            raise HTTPException(status_code=404, detail=f"Template '{req.template_id}' not found")
+        exclusions = load_exclusions(operational_db=_op_path(), source_db=_src_path())
+        draft_data = generate_draft(
+            prospect=prospect,
+            template=template,
+            settings=ws.get_settings(),
+            lm_adapter=_lm(ws),
+            use_lm=req.use_lm,
+            exclusions=exclusions,
+        )
+        saved = ws.save_draft(
+            business_id=draft_data["business_id"],
+            recipient_email=draft_data["recipient_email"],
+            subject=draft_data["subject"],
+            body=draft_data["body"],
+            template_id=draft_data["template_id"],
+            opening_line=draft_data["opening_line"],
+            product_focus=draft_data["product_focus"],
+            generation_mode=draft_data["generation_mode"],
+            lm_status=draft_data["lm_status"],
+            lm_error=draft_data["lm_error"],
+            manual_edited=False,
+            validation=draft_data["validation"],
+            evidence=draft_data["evidence"],
+        )
+        ws.log_activity(
+            "draft",
+            f"Generated draft {saved['id']} ({saved['generation_mode']}, valid={saved['validation_valid']})",
+            level="warning" if draft_data["lm_error"] else "info",
+            details={"lm_status": draft_data["lm_status"], "lm_error": draft_data["lm_error"]},
+        )
+        return {"draft": saved, "authorizes_sending": False}
+
+    @router.put("/drafts/{draft_id}")
+    async def edit_draft(draft_id: str, req: UpdateDraftRequest) -> Dict[str, Any]:
+        ws = _ws()
+        existing = ws.get_draft(draft_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Draft not found")
+        exclusions = load_exclusions(operational_db=_op_path(), source_db=_src_path())
+        recipient = req.recipient_email if req.recipient_email is not None else existing["recipient_email"]
+        opening = req.opening_line if req.opening_line is not None else existing["opening_line"]
+        focus = req.product_focus if req.product_focus is not None else existing["product_focus"]
+        validation = validate_draft(
+            recipient_email=recipient,
+            subject=req.subject,
+            body=req.body,
+            evidence=existing["evidence"],
+            opening_line=opening,
+            exclusions=exclusions,
+            business_id=existing["business_id"],
+        )
+        try:
+            saved = ws.save_draft(
+                draft_id=draft_id,
+                business_id=existing["business_id"],
+                recipient_email=recipient,
+                subject=req.subject.strip(),
+                body=req.body.strip(),
+                template_id=existing["template_id"],
+                opening_line=opening,
+                product_focus=focus,
+                generation_mode="manual",
+                lm_status=existing["lm_status"],
+                lm_error=existing["lm_error"],
+                manual_edited=True,
+                validation=validation,
+                evidence=existing["evidence"],
+            )
+            ws.log_activity("draft_edit", f"Manually edited draft {draft_id} (valid={validation['valid']})")
+            return {"draft": saved, "authorizes_sending": False}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/drafts/{draft_id}/review")
+    async def review_draft(draft_id: str, req: DraftReviewRequest) -> Dict[str, Any]:
+        ws = _ws()
+        existing = ws.get_draft(draft_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Draft not found")
+        # Re-validate against latest operational suppressions/prior-contacts before approval
+        if req.status == "APPROVED":
+            exclusions = load_exclusions(operational_db=_op_path(), source_db=_src_path())
+            val = validate_draft(
+                recipient_email=existing["recipient_email"],
+                subject=existing["subject"],
+                body=existing["body"],
+                evidence=existing["evidence"],
+                opening_line=existing["opening_line"],
+                exclusions=exclusions,
+                business_id=existing["business_id"],
+            )
+            if not val["valid"]:
+                ws.save_draft(
+                    draft_id=draft_id,
+                    business_id=existing["business_id"],
+                    recipient_email=existing["recipient_email"],
+                    subject=existing["subject"],
+                    body=existing["body"],
+                    template_id=existing["template_id"],
+                    opening_line=existing["opening_line"],
+                    product_focus=existing["product_focus"],
+                    generation_mode=existing["generation_mode"],
+                    lm_status=existing["lm_status"],
+                    lm_error=existing["lm_error"],
+                    manual_edited=existing["manual_edited"],
+                    validation=val,
+                    evidence=existing["evidence"],
+                )
+                raise HTTPException(status_code=400, detail="; ".join(val["errors"]))
+        try:
+            updated = ws.set_draft_status(draft_id, req.status, req.note)
+            return {"draft": updated, "authorizes_sending": False}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    # ── 4. Outreach (Loop 1 Operational SQLite Integration) ────────────────────
+
+    @router.get("/outreach/status")
+    async def outreach_status() -> Dict[str, Any]:
+        op = _read_operational_snapshot(_op_path())
+        ws = _ws()
+        approved_drafts = [
+            {
+                "id": d["id"],
+                "business_id": d["business_id"],
+                "recipient_email": d["recipient_email"],
+                "subject": d["subject"],
+                "generation_mode": d["generation_mode"],
+                "updated_at_utc": d["updated_at_utc"],
+            }
+            for d in ws.list_drafts(status="APPROVED")
+            if d.get("sent_at") is None
+        ]
+        return {**op, "production_enabled": False, "approved_drafts": approved_drafts}
+
+    @router.post("/outreach/prepare-batch")
+    async def prepare_batch(req: PrepareBatchRequest) -> Dict[str, Any]:
+        op_path = _op_path()
+        if not op_path or not op_path.exists():
+            raise HTTPException(status_code=400, detail="Operational SQLite store is not configured")
+        ws = _ws()
+        store = OperationalStore(op_path)
+        launch_id = (req.launch or f"review-{uuid4().hex[:8]}").strip()
+        try:
+            raw_artifact = scheduler.prepare(
+                store,
+                draft_db=ws.path,
+                draft_ids=req.draft_ids,
+                campaign=req.campaign,
+                launch=launch_id,
+                daily_cap=req.daily_cap,
+            )
+            artifact_sha = op_digest(raw_artifact)
+            parsed = op_decode(raw_artifact)
+            ws.log_activity(
+                "batch_prepare",
+                f"Prepared reviewed batch '{launch_id}' ({len(parsed['messages'])} messages, sha256={artifact_sha[:12]}…) — NOT authorized to send",
+            )
+            return {
+                "launch": launch_id,
+                "campaign": req.campaign,
+                "reviewed_sha256": artifact_sha,
+                "message_count": len(parsed["messages"]),
+                "messages": [
+                    {
+                        "draft_ref": m["draft_ref"],
+                        "message_id": m["identity"]["id"],
+                        "business": m["identity"]["business"],
+                        "recipient": m["identity"]["recipient"],
+                        "subject": m["identity"]["subject"],
+                    }
+                    for m in parsed["messages"]
+                ],
+                "authorizes_sending": False,
+                "production_enabled": False,
+            }
+        except (Denied, ValueError, sqlite3.Error, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/outreach/stop")
+    async def outreach_stop(req: StopResumeRequest) -> Dict[str, Any]:
+        op_path = _op_path()
+        if not op_path or not op_path.exists():
+            raise HTTPException(status_code=400, detail="Operational SQLite store is not configured")
+        store = OperationalStore(op_path)
+        try:
+            store.set_stop(True, decision=req.decision)
+            _ws().log_activity("stop", f"STOP engaged: {req.decision}", level="warning")
+            return {"status": scheduler.status(store), "production_enabled": False}
+        except (Denied, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @router.post("/outreach/resume")
+    async def outreach_resume(req: StopResumeRequest) -> Dict[str, Any]:
+        op_path = _op_path()
+        if not op_path or not op_path.exists():
+            raise HTTPException(status_code=400, detail="Operational SQLite store is not configured")
+        store = OperationalStore(op_path)
+        try:
+            store.set_stop(False, decision=req.decision)
+            _ws().log_activity("resume", f"Sandbox resumed (still requires fresh reviewed launch): {req.decision}")
+            return {"status": scheduler.status(store), "production_enabled": False}
+        except (Denied, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    # ── 5. Inbox (Replies, Bounces, Opt-outs, Opportunities) ───────────────────
+
+    @router.get("/inbox")
+    async def inbox() -> Dict[str, Any]:
+        op = _read_operational_snapshot(_op_path())
+        events = op["mailbox_events"]
+        replies = [e for e in events if "REPLY" in str(e.get("event_type") or "").upper()]
+        bounces = [e for e in events if "BOUNCE" in str(e.get("event_type") or "").upper() or "DSN" in str(e.get("event_type") or "").upper()]
+        opt_outs = [e for e in events if "UNSUB" in str(e.get("event_type") or "").upper() or "OPT" in str(e.get("event_type") or "").upper()]
+        opportunities = [
+            e for e in events
+            if "POSITIVE" in str(e.get("event_type") or "").upper() or "OPPORTUNITY" in str(e.get("event_type") or "").upper()
+        ]
+        ws = _ws()
+        return {
+            "configured": op["configured"],
+            "error": op["error"],
+            "mode": (op["status"] or {}).get("mode"),
+            "replies": replies,
+            "bounces": bounces,
+            "opt_outs": opt_outs,
+            "opportunities": opportunities,
+            "all_events": events,
+            "suppressions": op["suppressions"],
+            "prior_contacts": op["prior_contacts"],
+            "quarantines": op["quarantines"],
+            "reconciliations": op["reconciliations"],
+            "draft_opportunities": ws.list_drafts(status="APPROVED", limit=50),
+            "suppression_classifications": sorted(PERMANENT),
+        }
+
+    @router.post("/inbox/suppress")
+    async def add_suppression(req: SuppressRequest) -> Dict[str, Any]:
+        op_path = _op_path()
+        if not op_path or not op_path.exists():
+            raise HTTPException(status_code=400, detail="Operational SQLite store is not configured")
+        if req.kind not in {"email", "domain"} or req.classification not in PERMANENT:
+            raise HTTPException(status_code=400, detail="Invalid suppression kind or classification")
+        store = OperationalStore(op_path)
+        try:
+            store.suppress(req.kind, req.value.strip().lower(), req.classification, evidence=req.evidence)
+            _ws().log_activity("suppression", f"Recorded permanent suppression {req.kind}:{req.value} ({req.classification})")
+            return {"status": scheduler.status(store)}
+        except (Denied, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @router.post("/inbox/prior-contact")
+    async def add_prior_contact(req: PriorContactRequest) -> Dict[str, Any]:
+        op_path = _op_path()
+        if not op_path or not op_path.exists():
+            raise HTTPException(status_code=400, detail="Operational SQLite store is not configured")
+        store = OperationalStore(op_path)
+        try:
+            store.exclude_prior_contact(req.recipient.strip().lower(), evidence=req.evidence, business=req.business)
+            _ws().log_activity("prior_contact", f"Recorded prior-contact exclusion for {req.recipient}")
+            return {"status": scheduler.status(store)}
+        except (Denied, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    # ── 6. Settings (Non-secret only) ──────────────────────────────────────────
+
+    @router.get("/settings")
+    async def get_settings() -> Dict[str, Any]:
+        ws = _ws()
+        op_path = _op_path()
+        src_path = _src_path()
+        return {
+            "settings": ws.get_settings(),
+            "runtime": {
+                "workspace_db": ws.path.name,
+                "operational_db": op_path.name if op_path else None,
+                "operational_configured": bool(op_path and op_path.exists()),
+                "source_db": src_path.name if src_path else None,
+                "source_configured": bool(src_path and src_path.exists()),
+                "production_enabled": False,
+                "credentials_exposed": False,
+            },
+        }
+
+    @router.put("/settings/{key}")
+    async def update_setting(key: str, req: SettingUpdateRequest) -> Dict[str, Any]:
+        if is_secret_setting_key(key):
+            raise HTTPException(status_code=400, detail=f"Secret setting key '{key}' is prohibited in Control Room settings")
+        ws = _ws()
+        try:
+            saved = ws.set_setting(key, req.value)
+            ws.log_activity("settings", f"Updated non-secret setting '{key}'")
+            return saved
+        except (ValueError, sqlite3.IntegrityError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    return router
