@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LeadForge — Generate Email</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f17;
+      --card: #131a26;
+      --border: #233044;
+      --text: #e8eef7;
+      --muted: #8fa1bc;
+      --accent: #14b8a6;
+      --accent-hover: #0d9488;
+      --done: #10b981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 2rem 1rem 4rem;
+    }
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+    .controls {
+      display: flex;
+      gap: 0.75rem;
+      align-items: flex-end;
+      flex-wrap: wrap;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+      margin-bottom: 1.25rem;
+    }
+    label {
+      display: block;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-bottom: 0.4rem;
+    }
+    input[type="number"] {
+      width: 140px;
+      padding: 0.7rem 0.85rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0d131d;
+      color: var(--text);
+      font-size: 1rem;
+    }
+    button {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #1b2536;
+      color: var(--text);
+      padding: 0.55rem 0.9rem;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    .primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #06211d;
+      padding: 0.74rem 1.4rem;
+      font-size: 1rem;
+    }
+    .primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .primary:disabled { opacity: 0.6; cursor: wait; }
+    .status {
+      font-size: 0.88rem;
+      color: var(--muted);
+      margin: 0 0 1rem;
+      min-height: 1.2em;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.1rem 1.2rem;
+      margin-bottom: 1rem;
+    }
+    .card.is-done { opacity: 0.55; }
+    .meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.85rem;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+    .meta strong { color: var(--text); font-size: 0.96rem; }
+    .field {
+      margin-bottom: 0.75rem;
+    }
+    .field-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 0.3rem;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .copy-btn {
+      padding: 0.28rem 0.65rem;
+      font-size: 0.78rem;
+    }
+    .copy-btn.copied {
+      border-color: var(--done);
+      color: var(--done);
+    }
+    .value {
+      background: #0d131d;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.65rem 0.8rem;
+      font-size: 0.92rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.86rem;
+    }
+    .done-btn.active {
+      border-color: var(--done);
+      color: var(--done);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="controls">
+      <div>
+        <label for="count">How many</label>
+        <input id="count" type="number" min="1" max="30" value="5" />
+      </div>
+      <button id="generate" class="primary" type="button">Generate Email</button>
+    </div>
+
+    <div id="status" class="status"></div>
+    <div id="results"></div>
+  </main>
+
+  <script>
+    const DONE_KEY = 'leadforge_manual_done_ids_v1';
+    const countInput = document.getElementById('count');
+    const generateBtn = document.getElementById('generate');
+    const statusEl = document.getElementById('status');
+    const resultsEl = document.getElementById('results');
+
+    function getDoneIds() {
+      try {
+        return new Set(JSON.parse(localStorage.getItem(DONE_KEY) || '[]'));
+      } catch {
+        return new Set();
+      }
+    }
+
+    function saveDoneIds(set) {
+      localStorage.setItem(DONE_KEY, JSON.stringify([...set]));
+    }
+
+    async function copyText(text, btn) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      const prev = btn.textContent;
+      btn.textContent = 'Copied';
+      btn.classList.add('copied');
+      setTimeout(() => {
+        btn.textContent = prev;
+        btn.classList.remove('copied');
+      }, 1200);
+    }
+
+    function makeField(label, text, isBody) {
+      const wrap = document.createElement('div');
+      wrap.className = 'field';
+      const head = document.createElement('div');
+      head.className = 'field-head';
+      const span = document.createElement('span');
+      span.textContent = label;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'copy-btn';
+      btn.textContent = 'Copy';
+      btn.addEventListener('click', () => copyText(text, btn));
+      head.append(span, btn);
+
+      const val = document.createElement('div');
+      val.className = isBody ? 'value' : 'value mono';
+      val.textContent = text;
+      wrap.append(head, val);
+      return wrap;
+    }
+
+    function renderItems(items, meta) {
+      resultsEl.innerHTML = '';
+      if (!items.length) {
+        statusEl.textContent = meta.total_available === 0
+          ? 'No approved drafts available right now.'
+          : `All ${meta.total_available} currently available drafts are marked done.`;
+        return;
+      }
+      const note = items.length < meta.requested
+        ? `Showing ${items.length} of ${meta.requested} requested (${meta.total_available} total ready).`
+        : `${items.length} ready to copy.`;
+      statusEl.textContent = note;
+
+      const doneIds = getDoneIds();
+      for (const item of items) {
+        const card = document.createElement('article');
+        card.className = 'card' + (doneIds.has(item.draft_id) ? ' is-done' : '');
+
+        const header = document.createElement('div');
+        header.className = 'meta';
+        const left = document.createElement('div');
+        const title = document.createElement('strong');
+        title.textContent = item.company_name;
+        const sub = document.createElement('div');
+        sub.textContent = [item.area || item.city, item.category].filter(Boolean).join(' · ');
+        left.append(title, sub);
+
+        const doneBtn = document.createElement('button');
+        doneBtn.type = 'button';
+        doneBtn.className = 'done-btn' + (doneIds.has(item.draft_id) ? ' active' : '');
+        doneBtn.textContent = doneIds.has(item.draft_id) ? 'Done' : 'Mark Done';
+        doneBtn.addEventListener('click', () => {
+          const cur = getDoneIds();
+          if (cur.has(item.draft_id)) {
+            cur.delete(item.draft_id);
+            card.classList.remove('is-done');
+            doneBtn.classList.remove('active');
+            doneBtn.textContent = 'Mark Done';
+          } else {
+            cur.add(item.draft_id);
+            card.classList.add('is-done');
+            doneBtn.classList.add('active');
+            doneBtn.textContent = 'Done';
+          }
+          saveDoneIds(cur);
+        });
+        header.append(left, doneBtn);
+
+        card.append(
+          header,
+          makeField('To', item.recipient_email, false),
+          makeField('Subject', item.subject, false),
+          makeField('Body', item.body, true),
+        );
+        resultsEl.appendChild(card);
+      }
+    }
+
+    generateBtn.addEventListener('click', async () => {
+      const count = Math.max(1, Math.min(30, parseInt(countInput.value, 10) || 5));
+      countInput.value = String(count);
+      generateBtn.disabled = true;
+      statusEl.textContent = 'Loading…';
+      try {
+        const excludeIds = [...getDoneIds()];
+        const res = await fetch('/api/control-room/manual-queue', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ count, exclude_draft_ids: excludeIds }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Failed to load emails');
+        renderItems(data.items || [], data);
+      } catch (err) {
+        statusEl.textContent = String(err.message || err);
+      } finally {
+        generateBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

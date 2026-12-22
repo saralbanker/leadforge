@@ -80,6 +80,11 @@ class ClassifyResponseRequest(BaseModel):
     evidence_ref: str = ""
 
 
+class ManualQueueRequest(BaseModel):
+    count: int = 5
+    exclude_draft_ids: List[str] = []
+
+
 class ImportExistingRequest(BaseModel):
     source_db: Optional[str] = None
     limit: int = 500
@@ -1008,6 +1013,51 @@ def create_control_room_router(
             return {"status": scheduler.status(store)}
         except (Denied, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+
+    @router.post("/manual-queue")
+    async def manual_queue(req: ManualQueueRequest) -> Dict[str, Any]:
+        """Return approved, non-excluded drafts ready for manual copy-paste (never sends email)."""
+        ws = _ws()
+        requested = max(1, min(int(req.count or 1), 30))
+        excluded_ids = set(req.exclude_draft_ids or [])
+        prospect_map = {p["business_id"]: p for p in ws.list_prospects(limit=1000)}
+        candidates = ws.list_drafts(status="APPROVED", limit=1000)
+        # Oldest first so the operator works cleanly through the queue.
+        candidates.sort(key=lambda d: (d.get("created_at_utc") or "", d.get("id") or ""))
+        items: List[Dict[str, Any]] = []
+        total_available = 0
+        for d in candidates:
+            if d.get("sent_at") is not None:
+                continue
+            prospect = prospect_map.get(d["business_id"], {})
+            if prospect.get("exclusion_status") in {"suppressed", "prior_contact"}:
+                continue
+            if prospect.get("eligibility_status") == "excluded":
+                continue
+            if not d.get("validation_valid"):
+                continue
+            total_available += 1
+            if d["id"] in excluded_ids or len(items) >= requested:
+                continue
+            items.append({
+                "draft_id": d["id"],
+                "business_id": d["business_id"],
+                "company_name": prospect.get("name") or d["business_id"],
+                "area": prospect.get("area") or "",
+                "city": prospect.get("city") or "",
+                "category": prospect.get("category") or "",
+                "website_url": prospect.get("website_url") or "",
+                "recipient_email": d["recipient_email"],
+                "subject": d["subject"],
+                "body": d["body"],
+            })
+        return {
+            "requested": requested,
+            "returned": len(items),
+            "total_available": total_available,
+            "items": items,
+            "authorizes_sending": False,
+        }
 
     # ── 6. Settings (Non-secret only) ──────────────────────────────────────────
 
