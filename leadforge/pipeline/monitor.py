@@ -655,7 +655,7 @@ def send_authorized_diagnostic(
     with closing(connect(ws.path, readonly=True)) as db:
         if db.execute("SELECT 1 FROM prospects WHERE lower(contact_email)=?", (to_email.lower(),)).fetchone():
             raise ValueError("Use a consenting test mailbox outside the business queue")
-    state = owner_db or Path(os.getenv("LEADFORGE_OWNER_DIR", "~/.local/share/leadforge/owner")).expanduser() / "owner.db"
+    state = owner_db or Path(os.getenv("LEADFORGE_OWNER_DIR", "~/.local/share/leadforge/spacemail")).expanduser() / "owner.db"
     if state.exists() or owner_db is not None:
         with closing(connect(state, readonly=True)) as db:
             if db.execute("""SELECT 1 FROM permanent_suppressions WHERE (kind='email' AND value=?)
@@ -696,6 +696,27 @@ def send_authorized_diagnostic(
         resp_text = reply.decode("utf-8", errors="replace")
     duration_seconds = round(time.monotonic() - started, 4)
 
+    # Non-Gmail SMTP servers (e.g., Spacemail) do not auto-append SMTP submissions to IMAP Sent.
+    sent_appended = False
+    sent_folder_name = ""
+    if code == 250 and not google_submission(host):
+        try:
+            imap_host = SPACEMAIL_HOST if spacemail_submission(host) else host
+            with imaplib.IMAP4_SSL(imap_host, 993, ssl_context=ctx, timeout=20) as imap:
+                imap.login(login, secret)
+                fmap = discover_imap_folders(imap)
+                sent_folder_name = fmap.get("sent") or ""
+                if sent_folder_name:
+                    app_typ, _ = imap.append(
+                        _quote_imap_mailbox(sent_folder_name),
+                        "\\Seen",
+                        imaplib.Time2Internaldate(time.time()),
+                        msg.as_bytes(),
+                    )
+                    sent_appended = app_typ == "OK"
+        except Exception:
+            sent_appended = False
+
     result = {
         "provider": provider_label(host),
         "smtp_host": host,
@@ -711,16 +732,18 @@ def send_authorized_diagnostic(
         "smtp_code": code,
         "smtp_response": resp_text,
         "duration_seconds": duration_seconds,
+        "sent_folder_appended": sent_appended,
+        "sent_folder": sent_folder_name,
         "note": "SMTP acceptance does not prove recipient delivery; verify recipient receipt and headers.",
     }
     with sqlite3.connect(str(ws.path), timeout=5.0) as conn:
         conn.execute(
             """INSERT INTO diagnostic_messages
                (id, message_id, recipient_email, sender_email, reply_to, subject, authorization_ref,
-                smtp_code, smtp_response, sent_at_utc)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                smtp_code, smtp_response, sent_at_utc, sent_folder_confirmed)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (f"diag_{uuid4().hex[:12]}", mid, to_email.strip().lower(), sender_from, reply_to,
-             final_subject, authorization_ref.strip(), code, resp_text, utc_now()),
+             final_subject, authorization_ref.strip(), code, resp_text, utc_now(), int(sent_appended)),
         )
         conn.commit()
     ws.log_activity(

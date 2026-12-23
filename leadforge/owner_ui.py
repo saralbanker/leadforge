@@ -251,7 +251,7 @@ def main():
     import uvicorn
 
     root = Path("/mnt/data/leadforge_data")
-    state = Path(os.getenv("LEADFORGE_OWNER_DIR", "~/.local/share/leadforge/owner")).expanduser().resolve()
+    state = Path(os.getenv("LEADFORGE_OWNER_DIR", "~/.local/share/leadforge/spacemail")).expanduser().resolve()
     workspace = Path(os.environ.setdefault("LEADFORGE_WORKSPACE_DB", str(root / "live_portfolio/workspace.db")))
     exclusions = Path(os.getenv("LEADFORGE_EXCLUSIONS_DB", root / "candidates/sqlite_phase1_0ef8e35/operational_candidate.db"))
     os.environ["LEADFORGE_OPERATIONAL_DB"] = str(state / "owner.db")

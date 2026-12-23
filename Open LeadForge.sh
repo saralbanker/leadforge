@@ -14,5 +14,6 @@ if [[ ! -f frontend/dist/index.html ]] || [[ -n "$(find frontend/src frontend/pu
     (cd frontend && npm run build)
 fi
 
+export LEADFORGE_OWNER_DIR="${LEADFORGE_OWNER_DIR:-$HOME/.local/share/leadforge/spacemail}"
 printf 'Opening LeadForge in your browser. Keep this terminal open. Press Ctrl+C to quit.\n'
 exec "$python_bin" -m leadforge.owner_ui
