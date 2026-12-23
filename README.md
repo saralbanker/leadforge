@@ -1,5 +1,7 @@
 # LeadForge MVP
 
+Open the local outreach dashboard with `bash "./Open LeadForge.sh"` from the engine Git root. On the recovery desktop, run `leadforge` from any folder. Choose recipients, review each email and confirm one batch. See the [owner guide](docs/OWNER_OUTREACH.md) for setup and CLI instructions.
+
 LeadForge is an automated local business discovery and lead prioritization tool for cold calling, designed to help sales teams identify high-priority prospects (businesses without websites) in Ahmedabad, Gujarat.
 
 ---

@@ -11,6 +11,7 @@ SCHEMA_DIR = Path(__file__).resolve().parents[1] / "migrations_v2"
 SCHEMA_NAMES = ("v2_001_lean_operational.sql", "v2_002_operational_authority.sql")
 APPLICATION_ID = 1279676240
 VERSION = 2
+OWNER_VERSION = 3
 BUSY_SECONDS = 1.0
 
 
@@ -33,7 +34,7 @@ def connect(path, *, readonly=False):
 def require_schema(conn):
     if (
         conn.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
-        or conn.execute("PRAGMA user_version").fetchone()[0] != VERSION
+        or conn.execute("PRAGMA user_version").fetchone()[0] not in (VERSION, OWNER_VERSION)
     ):
         raise ValueError("Unsupported operational database schema")
 
@@ -82,6 +83,8 @@ def schema_inputs():
 def initialize(conn, schemas, *, mode, invalidated_through, daily_cap=None, pacing_seconds=None):
     for name in SCHEMA_NAMES:
         conn.executescript(schemas[name].decode("utf-8"))
+    if mode == "owner":
+        conn.executescript(Path(__file__).with_name("owner_schema.sql").read_text(encoding="utf-8"))
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute(
         """INSERT INTO control(id, mode, stopped, invalidated_through, daily_cap, pacing_seconds)

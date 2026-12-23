@@ -6,6 +6,7 @@ import LoadingSpinner from '../components/LoadingSpinner';
 export default function SettingsTab({ apiBase, onChanged }) {
   const [settings, setSettings] = useState({});
   const [runtime, setRuntime] = useState(null);
+  const [mailProvider, setMailProvider] = useState(null);
   const [edited, setEdited] = useState({});
   const [loading, setLoading] = useState(true);
   const [savingKey, setSavingKey] = useState('');
@@ -21,6 +22,7 @@ export default function SettingsTab({ apiBase, onChanged }) {
       if (!res.ok) throw new Error(json.detail || 'Failed to load settings');
       setSettings(json.settings || {});
       setRuntime(json.runtime || null);
+      setMailProvider(json.mail_provider || null);
       const next = {};
       Object.entries(json.settings || {}).forEach(([k, v]) => {
         next[k] = v.value;
@@ -85,8 +87,15 @@ export default function SettingsTab({ apiBase, onChanged }) {
           <div>Workspace DB: <strong>{runtime?.workspace_db || '—'}</strong></div>
           <div>Operational DB: <strong>{runtime?.operational_db || 'not configured'}</strong></div>
           <div>Source DB: <strong>{runtime?.source_db || 'not configured'}</strong></div>
+          <div>Mail Provider: <strong>{mailProvider?.provider || 'unconfigured'}</strong></div>
+          <div>SMTP: <strong>{mailProvider?.smtp_host || '—'}:{mailProvider?.smtp_port || 465} ({mailProvider?.security || 'implicit_tls'})</strong></div>
+          <div>IMAP: <strong>{mailProvider?.imap_host || '—'}:{mailProvider?.imap_port || 993} ({mailProvider?.security || 'implicit_tls'})</strong></div>
+          <div>From: <strong>{mailProvider?.from_display || mailProvider?.sender_address || '—'}</strong></div>
+          <div>Reply-To / Envelope: <strong>{mailProvider?.reply_to || '—'} / {mailProvider?.envelope_sender || '—'}</strong></div>
+          <div>Mailbox Secret: <strong style={{ color: mailProvider?.credentials_configured ? '#10b981' : '#f59e0b' }}>{mailProvider?.credentials_configured ? 'PROVISIONED (hidden)' : 'NOT PROVISIONED'}</strong></div>
+          <div>Gmail Auto-Fallback: <strong style={{ color: '#10b981' }}>DISABLED</strong></div>
           <div>Credentials Exposed: <strong style={{ color: '#10b981' }}>NO</strong></div>
-          <div>Production Scheduling: <strong style={{ color: '#f87171' }}>DISABLED</strong></div>
+          <div>Batch controls are available in <a href="#outreach">Outreach</a>.</div>
         </div>
       </section>
 
@@ -100,10 +109,11 @@ export default function SettingsTab({ apiBase, onChanged }) {
               {keys.map((key) => (
                 <div key={key} style={{ display: 'grid', gridTemplateColumns: '240px 1fr auto', gap: '0.75rem', alignItems: 'center' }}>
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: '0.82rem' }}>{key}</div>
+                    <label htmlFor={'setting-'+key} style={{ fontWeight: 600, fontSize: '0.82rem' }}>{key}</label>
                     <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{settings[key].description}</div>
                   </div>
                   <input
+                    id={'setting-'+key}
                     className="form-input"
                     value={edited[key] ?? ''}
                     onChange={(e) => setEdited({ ...edited, [key]: e.target.value })}

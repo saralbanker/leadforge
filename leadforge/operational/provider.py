@@ -18,6 +18,33 @@ MAILBOX_ROLES = frozenset({"sent", "inbox", "spam", "all_mail", "trash"})
 PAYLOAD_TIMEOUT = 0.5
 GMAIL_ENDPOINTS = {"imap": ("imap.gmail.com", {(993, "implicit")}),
                    "smtp": ("smtp.gmail.com", {(465, "implicit"), (587, "starttls")})}
+SPACEMAIL_HOST = "mail.spacemail.com"
+SPACEMAIL_ENDPOINTS = {"imap": (SPACEMAIL_HOST, {(993, "implicit")}),
+                       "smtp": (SPACEMAIL_HOST, {(465, "implicit")})}
+SPACEMAIL_QUOTAS = {
+    "provider": "Spacemail",
+    "trial_hourly_cap": 20,
+    "paid_hourly_cap": 500,
+    "max_recipients_per_message": 50,
+}
+
+
+def google_submission(hostname):
+    return hostname.lower().endswith((".gmail.com", ".google.com", ".googlemail.com"))
+
+
+def spacemail_submission(hostname):
+    host = (hostname or "").lower()
+    return host == SPACEMAIL_HOST or host.endswith(".spacemail.com")
+
+
+def provider_label(hostname):
+    host = (hostname or "").lower()
+    if spacemail_submission(host):
+        return "Spacemail"
+    if google_submission(host):
+        return "Gmail"
+    return host or "unconfigured"
 
 
 def account_address(value):
@@ -209,12 +236,20 @@ class Provider:
         except ValueError:
             raise Denied("A numeric loopback provider address is required") from None
         hostname, endpoints = GMAIL_ENDPOINTS[self.protocol]
+        sm_host, sm_endpoints = SPACEMAIL_ENDPOINTS[self.protocol]
         require(self.auth in {"password", "xoauth2"}
-                or (self.protocol == "imap" and self.auth == "app_password"),
+                or (self.auth == "app_password" and (self.protocol == "imap" or address.is_global)),
                 "Unsupported provider authentication")
+        gmail = self.hostname == hostname and self.auth in {"xoauth2", "app_password"}
+        spacemail = self.hostname == sm_host and self.auth == "password" and (self.port, self.tls) in sm_endpoints
+        independent = (self.protocol == "smtp"
+                       and not google_submission(self.hostname)
+                       and not spacemail_submission(self.hostname)
+                       and self.auth == "password")
+        allowed_endpoint = (self.port, self.tls) in (sm_endpoints if spacemail else endpoints)
         require(getattr(address, "scope_id", None) is None and (address.is_loopback or (
-                address.is_global and self.hostname == hostname and (self.port, self.tls) in endpoints
-                and self.ca_file is None and self.auth in {"xoauth2", "app_password"})),
+                address.is_global and not address.is_multicast and (gmail or spacemail or independent)
+                and allowed_endpoint and self.ca_file is None)),
                 "Live provider connectivity is disabled")
         account_address(self.login_account)
         require(type(self.port) is int and 0 < self.port <= 65535 and type(self.deadlines) is Deadlines
@@ -230,11 +265,17 @@ class Provider:
             require(not self.folders, "SMTP does not accept mailbox folders")
 
     @classmethod
-    def load(cls, path, *, protocol):
+    def load(cls, path, *, protocol, owner_hostname=None):
         """Load an explicit profile. There is no environment or legacy settings fallback."""
         try:
             config = decode(read_fixture(path, limit=16 * 1024, deadline=time.monotonic() + 2))
             require(isinstance(config, dict), "Provider configuration must be an object")
+            if owner_hostname is not None:
+                require(protocol == "smtp" and config.get("hostname") == owner_hostname
+                        and os.environ.get("LEADFORGE_STRICT_OFFLINE") != "1", "Owner SMTP profile mismatch")
+                if "address" not in config:
+                    addresses = socket.getaddrinfo(owner_hostname, None, type=socket.SOCK_STREAM)
+                    config["address"] = next((item[4][0] for item in addresses if ip_address(item[4][0]).is_global), None)
             paths = {key: Path(config.pop(key)) for key in ("secret_file", "ca_file") if key in config}
             bounds = Deadlines(**config.pop("deadlines", {}))
             folders = tuple(folder_names(config.pop("folders")).items()) if "folders" in config else ()
@@ -277,7 +318,7 @@ class Provider:
 class TLSWire:
     """One protocol connection with a monotonic deadline across each I/O operation."""
 
-    def __init__(self, store, endpoint, ca_file, *, hostname, deadline, provider=None, historical_inspection=False):
+    def __init__(self, store, endpoint, ca_file, *, hostname, deadline, provider=None, historical_inspection=False, owner_submission=False):
         self.provider = provider
         if provider is None:
             endpoint = Path(endpoint).absolute()
@@ -287,8 +328,11 @@ class TLSWire:
             self.hostname = hostname
             self.bounds = Deadlines()
         else:
-            require(provider.loopback or (historical_inspection and provider.protocol == "imap"
-                    and os.environ.get("LEADFORGE_STRICT_OFFLINE") != "1"), "Live provider connectivity is disabled")
+            if not provider.loopback:
+                permitted = (historical_inspection and provider.protocol == "imap") or (
+                    owner_submission and provider.protocol == "smtp" and store.status()["mode"] == "owner")
+                require(permitted and os.environ.get("LEADFORGE_STRICT_OFFLINE") != "1",
+                        "Live provider connectivity is disabled")
             address = ip_address(provider.address)
             self.family = socket.AF_INET if address.version == 4 else socket.AF_INET6
             self.endpoint = (str(address), provider.port)

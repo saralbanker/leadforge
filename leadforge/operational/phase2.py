@@ -6,7 +6,7 @@ from dataclasses import asdict
 import sqlite3
 import time
 
-from . import reconcile, scheduler
+from . import owner, reconcile, scheduler
 from .dispatch import dispatch
 from .provider import Provider
 from .store import Message, OperationalStore, canonical_json
@@ -16,11 +16,32 @@ from .validation import PERMANENT
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--db", required=True, help="existing SQLite sandbox")
+    parser.add_argument("--db", required=True, help="operational SQLite database")
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init-sandbox")
     init.add_argument("--daily-cap", type=int, default=scheduler.DEFAULT_CAP)
+    setup = commands.add_parser("init-owner", help="create a separate stopped owner database")
+    setup.add_argument("--draft-db", required=True)
+    setup.add_argument("--sender", required=True)
+    setup.add_argument("--login")
+    setup.add_argument("--smtp-host", required=True)
+    setup.add_argument("--daily-cap", type=int, default=20)
+    setup.add_argument("--exclusions-from", required=True, help="stopped operational database, read only")
+    select = commands.add_parser("prepare-owner", help="preview approved first touches without sending")
+    select.add_argument("--count", type=int, default=10)
+    select.add_argument("--output", required=True)
+    select.add_argument("--provider-basis", default="", help="document provider eligibility for held contacts")
+    run = commands.add_parser("run-batch", allow_abbrev=False, help="submit one authorized owner batch")
+    run.add_argument("--live", action="store_true", required=True)
+    run.add_argument("--digest", required=True)
+    run.add_argument("--provider-config", required=True)
     commands.add_parser("status")
+    auth = commands.add_parser("review-owner-auth", help="record a verified recipient export while stopped")
+    auth.add_argument("--recipient-eml", required=True)
+    auth.add_argument("--use-gmail-from", action="store_true",
+                      help="explicitly approve the visible Gmail login while retaining the registered Reply-To")
+    auth.add_argument("--receiver", required=True, help="trusted receiver authserv-id")
+    auth.add_argument("--decision", required=True, help="reference for verified receipt, route and reply")
     for command in ("stop", "resume"):
         commands.add_parser(command).add_argument("--decision", required=True)
     campaign = commands.add_parser("register-campaign")
@@ -42,6 +63,8 @@ def main(argv=None):
     launch.add_argument("--digest", required=True)
     launch.add_argument("--revision", required=True, type=int)
     launch.add_argument("--decision", required=True)
+    launch.add_argument("--history-review", help="owner review of prior contacts, opt-outs and uncertain history")
+    launch.add_argument("--provider-basis", default="", help="same basis as prepare-owner")
     tick = commands.add_parser("tick")
     tick.add_argument("--provider-config", required=True)
     suppress = commands.add_parser("suppress")
@@ -91,6 +114,17 @@ def main(argv=None):
     try:
         if args.command == "init-sandbox":
             result = scheduler.status(scheduler.create_sandbox(args.db, daily_cap=args.daily_cap))
+        elif args.command == "init-owner":
+            result = owner.create(args.db, draft_db=args.draft_db, sender=args.sender, login=args.login,
+                                  daily_cap=args.daily_cap, exclusions_from=args.exclusions_from, smtp_host=args.smtp_host)
+        elif args.command == "prepare-owner":
+            result = owner.prepare(store, count=args.count, output=args.output, provider_basis=args.provider_basis)
+        elif args.command == "run-batch":
+            result = owner.run(store, args.provider_config, reviewed_sha256=args.digest)
+        elif args.command == "review-owner-auth":
+            result = owner.review_authentication(store, read_fixture(args.recipient_eml, deadline=deadline),
+                                                 receiver=args.receiver, decision=args.decision,
+                                                 use_gmail_from=args.use_gmail_from)
         elif args.command == "status":
             result = scheduler.status(store)
         elif args.command in {"stop", "resume"}:
@@ -108,9 +142,13 @@ def main(argv=None):
             write_artifact(args.output, artifact)
             result = {"reviewed_sha256": digest(artifact), "launch": args.launch}
         elif args.command == "authorize-batch":
-            result = scheduler.authorize(store, read_fixture(args.batch, deadline=deadline),
-                                         reviewed_sha256=args.digest, expected_revision=args.revision,
-                                         decision=args.decision)
+            raw = read_fixture(args.batch, deadline=deadline)
+            binding = dict(reviewed_sha256=args.digest, expected_revision=args.revision, decision=args.decision)
+            if store.status()["mode"] == "owner":
+                result = owner.authorize(store, raw, history_review=args.history_review,
+                                         provider_basis=args.provider_basis, **binding)
+            else:
+                result = scheduler.authorize(store, raw, **binding)
         elif args.command == "tick":
             result = scheduler.tick(store, Provider.load(args.provider_config, protocol="smtp"))
         elif args.command == "suppress":
@@ -167,6 +205,8 @@ def main(argv=None):
         parser.exit(2, f"{error}\n")
     print(canonical_json(result))
     outcome = result.get("status", result.get("state"))
+    if args.command == "run-batch":
+        return int(outcome != "complete")
     if args.command == "tick":
         outcome = result["dispatch"]["state"] if result["dispatch"] else outcome["state"]
     return int(outcome in {"blocked", "rejected", "ambiguous"}

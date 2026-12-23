@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from leadforge.config import BASE_DIR
 from leadforge.operational import scheduler
 from leadforge.operational.database import connect as op_connect, require_schema as op_require_schema
+from leadforge.operational.provider import SPACEMAIL_HOST, SPACEMAIL_QUOTAS, provider_label, spacemail_submission
 from leadforge.operational.store import Denied, OperationalStore
 from leadforge.operational.synthetic import decode as op_decode, digest as op_digest
 from leadforge.operational.validation import PERMANENT
@@ -240,11 +241,12 @@ def _read_operational_snapshot(op_path: Optional[Path]) -> Dict[str, Any]:
                        FROM campaigns c ORDER BY c.id"""
                 ).fetchall()
             ]
+            reconciliation = "NULL AS reconciliation" if sched["mode"] == "owner" else "reconciliation"
             launches = [
                 dict(r)
                 for r in db.execute(
-                    """SELECT id, campaign, step, batch, batch_cap, daily_cap, issued_at, expires_at,
-                              launch_epoch, reconciliation, approval, revision
+                    f"""SELECT id, campaign, step, batch, batch_cap, daily_cap, issued_at, expires_at,
+                              launch_epoch, {reconciliation}, approval, revision
                        FROM launch_authorizations ORDER BY revision DESC LIMIT 20"""
                 ).fetchall()
             ]
@@ -297,7 +299,7 @@ def _read_operational_snapshot(op_path: Optional[Path]) -> Dict[str, Any]:
                     "revision": r["revision"],
                     "kind": r["kind"],
                     "ts": r["ts"],
-                    "details": json.loads(r["details"]) if r["details"] else {},
+                    "details": json.loads(r["details"]) if r["details"] and sched["mode"] != "owner" else {},
                 }
                 for r in db.execute(
                     "SELECT revision, kind, ts, details FROM operational_events ORDER BY revision DESC LIMIT 30"
@@ -333,6 +335,95 @@ def _read_operational_snapshot(op_path: Optional[Path]) -> Dict[str, Any]:
             "prior_contacts": [],
             "recent_events": [],
         }
+
+
+def _active_mail_provider(ws: WorkspaceStore, op_path: Optional[Path]) -> Dict[str, Any]:
+    """Build non-secret active provider and sender identity summary for Control Room."""
+    settings = ws.get_settings()
+
+    def _sv(key: str, default: str = "") -> str:
+        item = settings.get(key)
+        return str(item["value"]) if item and item.get("value") is not None else default
+
+    smtp_host = _sv("outreach.smtp_host", "")
+    imap_host = _sv("outreach.imap_host", smtp_host)
+    sender_name = _sv("outreach.sender_name", "Saral Banker")
+    company_name = _sv("outreach.footer_company_name", "OrvionTech")
+    display_name = _sv("outreach.display_name", f"{sender_name} | {company_name}".strip(" |"))
+    sender_address = _sv("outreach.sender_address", "")
+    reply_to = _sv("outreach.reply_to", sender_address)
+    envelope_sender = _sv("outreach.envelope_sender", sender_address)
+    login = _sv("outreach.login", sender_address)
+
+    if op_path and op_path.exists():
+        try:
+            with closing(op_connect(op_path, readonly=True)) as db:
+                row = db.execute(
+                    "SELECT details FROM operational_events WHERE revision=1 AND kind='OWNER_INITIALIZED'"
+                ).fetchone()
+                if row and row[0]:
+                    info = json.loads(row[0])
+                    if not smtp_host:
+                        smtp_host = info.get("smtp_host", "")
+                    if not sender_address:
+                        sender_address = info.get("sender", "")
+                    if not login:
+                        login = info.get("login", sender_address)
+        except (ValueError, sqlite3.Error, OSError):
+            pass
+
+    if not imap_host:
+        imap_host = SPACEMAIL_HOST if spacemail_submission(smtp_host) else "imap.gmail.com"
+    is_spacemail = spacemail_submission(smtp_host)
+    cred_configured = False
+    secret_env_key = "SPACEMAIL_PASSWORD" if is_spacemail else "GMAIL_APP_PASSWORD"
+    env_file = BASE_DIR / ".env"
+    if env_file.is_file():
+        try:
+            for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if line.startswith(f"{secret_env_key}="):
+                    cred_configured = bool(line.split("=", 1)[1].strip())
+                    break
+        except OSError:
+            pass
+    owner_dir = Path(os.getenv("LEADFORGE_OWNER_DIR", "~/.local/share/leadforge/spacemail")).expanduser()
+    if is_spacemail and not cred_configured:
+        cred_configured = (owner_dir / "smtp.secret").is_file()
+        if not cred_configured:
+            cred_configured = any(p.is_file() for p in owner_dir.glob("smtp-*.secret")) if owner_dir.is_dir() else False
+
+    try:
+        folder_map = json.loads(_sv("inbox.last_folder_map_json", "{}") or "{}")
+    except ValueError:
+        folder_map = {}
+
+    return {
+        "provider": provider_label(smtp_host),
+        "smtp_host": smtp_host or "unconfigured",
+        "smtp_port": int(_sv("outreach.smtp_port", "465") or 465),
+        "imap_host": imap_host or "unconfigured",
+        "imap_port": int(_sv("outreach.imap_port", "993") or 993),
+        "security": _sv("outreach.security", "implicit_tls"),
+        "sender_name": display_name,
+        "sender_address": sender_address,
+        "from_display": f"{display_name} <{sender_address}>" if sender_address and display_name else sender_address,
+        "reply_to": reply_to,
+        "envelope_sender": envelope_sender,
+        "login": login,
+        "credentials_configured": cred_configured,
+        "auto_fallback": False,
+        "quota": (
+            {**SPACEMAIL_QUOTAS, "plan": _sv("outreach.provider_plan", "trial"),
+             "hourly_cap": SPACEMAIL_QUOTAS["trial_hourly_cap"]
+             if _sv("outreach.provider_plan", "trial") == "trial"
+             else SPACEMAIL_QUOTAS["paid_hourly_cap"]}
+            if is_spacemail else None
+        ),
+        "imap_folders": folder_map,
+        "last_monitor_provider": _sv("inbox.active_provider", ""),
+        "last_monitor_login": _sv("inbox.active_login", ""),
+    }
 
 
 def create_control_room_router(
@@ -372,7 +463,7 @@ def create_control_room_router(
         sched = op["status"] or {}
         return {
             "ok": True,
-            "production_enabled": False,
+            "production_enabled": bool((op["status"] or {}).get("production_enabled")),
             "campaign": ws.campaign_capacity_status(),
             "discovery": {
                 "last_run_utc": _sv("discovery.last_run_utc"),
@@ -392,6 +483,7 @@ def create_control_room_router(
                 "state": sched.get("state", "unconfigured"),
                 "open_quarantines": [q["id"] for q in op["quarantines"] if not q.get("resolution")],
             },
+            "mail_provider": _active_mail_provider(ws, _op_path()),
         }
 
     @router.get("/overview")
@@ -408,8 +500,9 @@ def create_control_room_router(
         def _sv(k: str, d: str = "") -> str:
             return settings[k]["value"] if k in settings else d
         return {
-            "production_enabled": False,
+            "production_enabled": bool((op["status"] or {}).get("production_enabled")),
             "campaign": ws.campaign_capacity_status(),
+            "mail_provider": _active_mail_provider(ws, _op_path()),
             "discovery": {
                 "last_run_utc": _sv("discovery.last_run_utc"),
                 "last_status": _sv("discovery.last_status", "idle"),
@@ -841,7 +934,7 @@ def create_control_room_router(
         ]
         return {
             **op,
-            "production_enabled": False,
+            "production_enabled": bool((op["status"] or {}).get("production_enabled")),
             "campaign": ws.campaign_capacity_status(),
             "approved_drafts": approved_drafts,
         }
@@ -930,6 +1023,8 @@ def create_control_room_router(
             raise HTTPException(status_code=400, detail="Operational SQLite store is not configured")
         store = OperationalStore(op_path)
         try:
+            if store.status()["mode"] == "owner":
+                raise Denied("Resume owner outreach from the local CLI")
             store.set_stop(False, decision=req.decision)
             _ws().log_activity("resume", f"Sandbox resumed (still requires fresh reviewed launch): {req.decision}")
             return {"status": scheduler.status(store), "production_enabled": False}
@@ -1068,6 +1163,7 @@ def create_control_room_router(
         src_path = _src_path()
         return {
             "settings": ws.get_settings(),
+            "mail_provider": _active_mail_provider(ws, op_path),
             "runtime": {
                 "workspace_db": ws.path.name,
                 "operational_db": op_path.name if op_path else None,

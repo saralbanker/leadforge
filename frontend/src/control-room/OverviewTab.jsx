@@ -18,6 +18,7 @@ export default function OverviewTab({ data, onRefresh, onNavigate }) {
   const ws = data?.workspace || {};
   const camp = data?.campaign || {};
   const lm = data?.lm || {};
+  const mp = data?.mail_provider || {};
   const cap = op.daily_cap || 5;
   const used = op.daily_used || 0;
 
@@ -50,8 +51,16 @@ export default function OverviewTab({ data, onRefresh, onNavigate }) {
             mode: {op.mode || 'none'}
           </span>
           <span className="status-badge status-badge-failed">
-            production: disabled
+            {data?.production_enabled ? 'Owner mode' : 'Sending disabled'}
           </span>
+          <span className="status-badge status-badge-approved">
+            provider: {mp.provider || 'unconfigured'}
+          </span>
+          {mp.sender_address && (
+            <span className="status-badge status-badge-pending">
+              from: {mp.sender_address}
+            </span>
+          )}
         </div>
         <button className="btn-secondary" onClick={onRefresh}>
           <RefreshCw size={14} /> Refresh
@@ -83,6 +92,13 @@ export default function OverviewTab({ data, onRefresh, onNavigate }) {
           <h2 className="panel-title"><ShieldCheck size={16} /> Readiness & Schedule</h2>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', fontSize: '0.88rem' }}>
             <div className="detail-row"><span>Campaign / Offer:</span><strong>{camp.objective || 'PORTFOLIO_AND_REPUTATION'} · {camp.offer || 'FREE_WEBSITE_DEVELOPMENT'}</strong></div>
+            <div className="detail-row"><span>Active Mail Provider:</span><strong>{mp.provider || 'unconfigured'} ({mp.smtp_host || '—'}:{mp.smtp_port || 465} / {mp.imap_host || '—'}:{mp.imap_port || 993})</strong></div>
+            <div className="detail-row"><span>Sender Identity:</span><strong>{mp.from_display || mp.sender_address || '—'}</strong></div>
+            <div className="detail-row"><span>Reply-To / Envelope:</span><strong>{mp.reply_to || '—'} / {mp.envelope_sender || '—'}</strong></div>
+            <div className="detail-row"><span>Provider Credentials:</span><strong style={{ color: mp.credentials_configured ? '#10b981' : '#f59e0b' }}>{mp.credentials_configured ? 'Configured locally (hidden)' : 'Missing — provision locally'}</strong></div>
+            {mp.quota?.hourly_cap && (
+              <div className="detail-row"><span>Provider Quota ({mp.quota.plan}):</span><strong>{mp.quota.hourly_cap}/hr · {mp.quota.max_recipients_per_message} rcpt/msg · No Gmail fallback</strong></div>
+            )}
             <div className="detail-row"><span>Voluntary Outcomes:</span><strong>{camp.voluntary_testimonials ?? 0} testimonials · {camp.approved_case_studies ?? 0} case studies</strong></div>
             <div className="detail-row"><span>Window (IST):</span><strong>{(op.window_ist || ['10:00', '17:00']).join('–')}</strong></div>
             <div className="detail-row"><span>Allowed Days:</span><strong>{(op.days || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri']).join(', ')}</strong></div>

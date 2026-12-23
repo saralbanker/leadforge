@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from . import store as persistence
 from .database import connect, require_schema
+from .deliverability import delivery_summary
 from .dispatch import _validated_wire_payload, dispatch
 from .store import IST, Campaign, Denied, Launch, Message, require
 from .synthetic import decode, digest, encode
@@ -46,7 +47,7 @@ def register_campaign(store, *, campaign_id, sender, frozen_list, template, dail
             "template_sha256": digest(template)}
 
 
-def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_date=None):
+def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_date=None, reply_to=None):
     """Read selected approved drafts as input and serialize a private review artifact."""
     require(1 <= len(draft_ids) <= daily_cap <= MAX_CAP and len(set(draft_ids)) == len(draft_ids),
             "Choose distinct approved draft IDs within the requested cap")
@@ -82,19 +83,19 @@ def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_dat
             mid = f"{uuid4().hex}@{sender.rsplit('@', 1)[1]}"
             mail = EmailMessage(policy=SMTP)
             mail["From"], mail["To"], mail["Subject"] = sender, draft["recipient_email"], draft["subject"]
-            mail["Reply-To"] = sender
+            mail["Reply-To"] = reply_to or sender
             mail["Message-ID"], mail["Date"] = f"<{mid}>", format_datetime(now)
             mail.set_content(draft["body"], cte="quoted-printable")
             payload = mail.as_bytes()
             identity = Message(mid, draft["business_id"], draft["recipient_email"], sender, policy["template_sha256"],
                                digest(payload), draft["subject"], digest(payload.split(b"\r\n\r\n", 1)[1]))
-            _validated_wire_payload(identity, payload, synthetic=False)
+            _validated_wire_payload(identity, payload, synthetic=False, reply_to=reply_to)
             messages.append(dict(identity=asdict(identity), payload_b64=b64encode(payload).decode(), draft_ref=draft_id))
     return encode(dict(format="leadforge-first-touch-batch-v1", campaign=campaign, launch=launch,
                        date=batch_date.isoformat(), daily_cap=daily_cap, messages=messages))
 
 
-def authorize(store, raw, *, reviewed_sha256, expected_revision, decision):
+def authorize(store, raw, *, reviewed_sha256, expected_revision, decision, owner_review=None, resume_owner=False):
     """Freeze the ordered identities and exact draft bytes in the SQLite launch transaction."""
     require(digest(raw) == reviewed_sha256, "Reviewed batch digest differs from supplied bytes")
     batch = decode(raw)
@@ -105,6 +106,10 @@ def authorize(store, raw, *, reviewed_sha256, expected_revision, decision):
     require(type(batch["daily_cap"]) is int and isinstance(batch["messages"], list)
             and 1 <= len(batch["messages"]) <= batch["daily_cap"] <= MAX_CAP
             and isinstance(decision, str) and 0 < len(decision.strip()) <= 1024, "Invalid batch cap or decision")
+    reply_to = None
+    if store.status()["mode"] == "owner":
+        from .owner import _settings
+        reply_to = _settings(store)["sender"]
     identities = []
     for item in batch["messages"]:
         require(isinstance(item, dict) and set(item) == {"identity", "payload_b64", "draft_ref"}
@@ -112,7 +117,7 @@ def authorize(store, raw, *, reviewed_sha256, expected_revision, decision):
                 "Reviewed draft reference and exact wire bytes required")
         identity = Message(**item["identity"])
         payload = b64decode(item["payload_b64"], validate=True)
-        _validated_wire_payload(identity, payload, synthetic=False)
+        _validated_wire_payload(identity, payload, synthetic=False, reply_to=reply_to)
         identities.append(identity)
     for field in ("id", "business", "recipient"):
         require(len({getattr(item, field) for item in identities}) == len(identities),
@@ -121,7 +126,7 @@ def authorize(store, raw, *, reviewed_sha256, expected_revision, decision):
     launch = Launch(batch["launch"], batch["campaign"], 1, batch["launch"], len(identities),
                     batch["daily_cap"], close, START_MINUTE, END_MINUTE, decision)
     store.authorize(launch, reviewed_batch={**batch, "sha256": reviewed_sha256},
-                    expected_revision=expected_revision)
+                    expected_revision=expected_revision, owner_review=owner_review, resume_owner=resume_owner)
     return {"launch": launch.id, "reviewed_sha256": reviewed_sha256}
 
 
@@ -149,10 +154,13 @@ def _snapshot(store, connection=None):
                               ORDER BY revision DESC LIMIT 1""").fetchone()
         batch = decode(event[0].encode()) if event else None
         result = dict(format="leadforge-scheduler-status-v1", mode=control["mode"], revision=control["revision"],
+                      paused=persistence.owner_paused(control),
                       launch_epoch=control["launch_epoch"], stopped=bool(control["stopped"]),
-                      production_enabled=False, date_ist=local.date().isoformat(), window_ist=["10:00", "17:00"],
+                      production_enabled=control["mode"] == "owner" and not control["stopped"],
+                      date_ist=local.date().isoformat(), window_ist=["10:00", "17:00"],
                       days=["Mon", "Tue", "Wed", "Thu", "Fri"], daily_cap=control["daily_cap"],
-                      daily_used=used, max_daily_cap=MAX_CAP, pacing_seconds=control["pacing_seconds"],
+                      daily_used=used, max_daily_cap=20 if control["mode"] == "owner" else MAX_CAP,
+                      pacing_seconds=control["pacing_seconds"],
                       reconciliation=dict(reconciliation) if reconciliation else None, quarantine=quarantine,
                       unresolved_attempts=unresolved, launch=None, batch=None, next_eligible_at=None)
         next_item = None
@@ -166,7 +174,7 @@ def _snapshot(store, connection=None):
                     next_item = item
                 states[attempt["state"] if attempt else "pending"] += 1
             result["batch"] = {"sha256": batch["sha256"], "states": states, "date_ist": batch["date"]}
-        if control["mode"] != "sandbox" or control["stopped"]:
+        if control["mode"] not in ("sandbox", "owner") or control["stopped"]:
             result.update(state="held", reason="STOP or candidate hold is active")
         elif quarantine or unresolved:
             result.update(state="blocked", reason="Unresolved quarantine or transmission")
@@ -193,6 +201,15 @@ def _snapshot(store, connection=None):
                 else:
                     result["state"] = "blocked"
                 result["reason"] = reason
+        if control["mode"] == "owner":
+            delivery = delivery_summary(db)
+            result.update(delivery=delivery)
+            if result["paused"] and delivery["last_stop"]:
+                result["reason"] = delivery["last_stop"]
+            if delivery["authentication"] != "reviewed":
+                result.update(production_enabled=False, state="held")
+                if not result["paused"] or not delivery["last_stop"]:
+                    result["reason"] = "Sender authentication requires recipient evidence."
         return result, next_item
 
 

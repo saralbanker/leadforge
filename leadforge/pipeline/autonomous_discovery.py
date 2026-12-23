@@ -418,7 +418,6 @@ async def fetch_and_analyze_official_site(
 
     observations: List[Dict[str, Any]] = []
     emails: List[Dict[str, Any]] = []
-    seen_emails: set[str] = set()
     visited: set[str] = set()
     identity: Dict[str, str] = {"company_name": "", "address_hint": "", "body_excerpt": ""}
     error: Optional[str] = None
@@ -459,9 +458,7 @@ async def fetch_and_analyze_official_site(
                 if extra["address_hint"]:
                     identity["address_hint"] = extra["address_hint"]
             for em in obs["emails"]:
-                if em["email"] not in seen_emails:
-                    seen_emails.add(em["email"])
-                    emails.append(em)
+                emails.append(em)  # Preserve corroboration across pages and alternative contacts.
             if len(visited) == 1:
                 # Prioritize contact/about pages first
                 ordered = sorted(
@@ -486,6 +483,7 @@ async def fetch_and_analyze_official_site(
             0 if cat["email_category"] == "corporate" else -1,
             1 if e["source_type"] == "website_mailto" else 0,
             role_score,
+            1 if "contact" in e["source_url"].lower() else 0,
         )
 
     emails.sort(key=_rank, reverse=True)

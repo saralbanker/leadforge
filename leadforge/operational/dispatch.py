@@ -22,7 +22,7 @@ class DispatchResult:
     evidence: str
 
 
-def _validated_wire_payload(approved, payload, *, synthetic):
+def _validated_wire_payload(approved, payload, *, synthetic, reply_to=None):
     require(type(approved) is Message and type(payload) is bytes and 0 < len(payload) <= MAX_PAYLOAD,
             'An approved message and bounded immutable payload are required')
     headers, separator, body = payload.partition(b'\r\n\r\n')
@@ -37,8 +37,8 @@ def _validated_wire_payload(approved, payload, *, synthetic):
             and address_header(mail, 'From', synthetic=synthetic) == approved.sender
             and address_header(mail, 'To', synthetic=synthetic) == approved.recipient
             and header(mail, 'Sender', optional=True) is None
-            and (header(mail, 'Reply-To', optional=True) is None
-                 or address_header(mail, 'Reply-To', synthetic=synthetic) == approved.sender)
+            and ((reply_to is None and header(mail, 'Reply-To', optional=True) is None)
+                 or address_header(mail, 'Reply-To', synthetic=synthetic) == (reply_to or approved.sender))
             and message_id(mail, 'In-Reply-To', optional=True) == approved.in_reply_to
             and str(header(mail, 'Subject')) == approved.subject and digest(body) == approved.body_sha256
             and digest(payload) == approved.payload_sha256, 'Outbound bytes differ from approved identity')
@@ -46,13 +46,23 @@ def _validated_wire_payload(approved, payload, *, synthetic):
 
 
 class _Rejected(Exception):
-    pass
+    def __init__(self, stage, code, lines):
+        self.permanent_rejection = None
+        if stage in {'MAIL FROM', 'RCPT TO', 'DATA', 'Final DATA'}:
+            diagnostic = '\n'.join(line.decode('ascii') for line in lines)
+            if stage != 'MAIL FROM' and 500 <= code <= 599 and any(re.match(rb'(?:5\.7\.\d{1,3}|5\.1\.1)(?:\s|$)', line[4:])
+                                         for line in lines):
+                self.permanent_rejection = diagnostic
+            super().__init__(f'{stage}: SMTP {diagnostic}')
+        else:
+            super().__init__(f'{stage}: SMTP {code}')
 
 
 class _SMTP(TLSWire):
     def reply(self, stage, expected, deadline):
         first = None
         lines = []
+        raw_lines = []
         for _ in range(32):
             line = self.line(512, deadline)
             match = REPLY_LINE.fullmatch(line)
@@ -60,10 +70,11 @@ class _SMTP(TLSWire):
                 raise ProtocolError(f'Malformed SMTP reply during {stage}')
             first = match[1]
             lines.append(match[3] or b'')
+            raw_lines.append(line.removesuffix(b'\r\n'))
             if match[2] != b'-':
                 code = int(first)
                 if 400 <= code <= 599:
-                    raise _Rejected(f"{stage}: SMTP {code}")
+                    raise _Rejected(stage, code, raw_lines)
                 if code not in expected:
                     raise ProtocolError(f'Unexpected SMTP reply during {stage}: {code}')
                 return code, lines
@@ -77,7 +88,9 @@ class _SMTP(TLSWire):
         return self.reply(stage, expected, deadline)
 
     def ehlo(self):
-        _, lines = self.command(b'EHLO leadforge.test', 'EHLO', {250})
+        domain = (self.provider.account.rsplit('@', 1)[1] if self.provider and not self.provider.loopback
+                  else 'leadforge.test')
+        _, lines = self.command(b'EHLO ' + domain.encode('ascii'), 'EHLO', {250})
         return [line.upper().split() for line in lines[1:] if line.strip()]
 
     def authenticate(self):
@@ -118,24 +131,36 @@ class _SMTP(TLSWire):
             raise ProtocolError('Unexpected SMTP success after an OAuth error challenge')
 
 
-def dispatch(store, launch_id, approved: Message, payload: bytes, *, fixture_socket=None, fixture_ca=None, provider=None):
+def dispatch(store, launch_id, approved: Message, payload: bytes, *, fixture_socket=None, fixture_ca=None, provider=None,
+             owner_digest=None):
     """Submit through either transport with the same exact one-use reservation."""
     require(type(store) is OperationalStore, 'Authoritative SQLite store required')
-    require(store.status()['mode'] == 'sandbox', 'Candidate is held inactive')
+    owner_submission = owner_digest is not None
+    mode = store.status()['mode']
+    require(mode == ('owner' if owner_submission else 'sandbox'), 'Candidate is held inactive or wrong dispatch mode')
     require((provider is None and fixture_socket is not None and fixture_ca is not None)
             or (type(provider) is Provider and provider.protocol == 'smtp'
                 and fixture_socket is None and fixture_ca is None), 'Choose one SMTP transport')
-    frame = _validated_wire_payload(approved, payload, synthetic=provider is None)
-    require(provider is None or provider.loopback, 'Live provider connectivity is disabled')
-    require(provider is None or approved.sender == provider.account, 'SMTP account differs from approved sender')
+    reply_to = None
+    if owner_submission:
+        from .owner import validate_submission
+
+        require(provider is not None, 'Owner submission requires a live SMTP profile')
+        reply_to = validate_submission(store, provider, launch_id, approved, owner_digest)
+    else:
+        require(provider is None or provider.loopback, 'Live provider connectivity is disabled')
+        require(provider is None or approved.sender == provider.account, 'SMTP account differs from approved sender')
+    frame = _validated_wire_payload(approved, payload, synthetic=provider is None, reply_to=reply_to)
     deadline = time.monotonic() + (SMTP_TIMEOUT if provider is None else provider.deadlines.total)
-    wire = _SMTP(store, fixture_socket, fixture_ca, hostname='smtp.leadforge.test', deadline=deadline, provider=provider)
+    wire = _SMTP(store, fixture_socket, fixture_ca, hostname='smtp.leadforge.test', deadline=deadline,
+                 provider=provider, owner_submission=owner_submission)
     attempt = store.reserve(launch_id, approved, require_reviewed=True,
                             mailbox_format='leadforge-imap-capture-v1' if provider is None
                             else 'leadforge-imap-capture-v2',
                             mailbox_login=None if provider is None else provider.login_account)
     handoff = None
     payload_started = False
+    permanent_rejection = None
     try:
         with wire:
             wire.authenticate()
@@ -145,6 +170,8 @@ def dispatch(store, launch_id, approved: Message, payload: bytes, *, fixture_soc
             wire.command(b'DATA', 'DATA', {354})
             if wire.buffer:
                 raise ProtocolError('Unsolicited SMTP reply before payload')
+            if owner_submission:
+                validate_submission(store, provider, launch_id, approved, owner_digest)
             with store.payload_fence(handoff, payload=payload, envelope_sender=approved.sender,
                                      recipients=(approved.recipient,)):
                 payload_deadline = wire.command_deadline(PAYLOAD_TIMEOUT)
@@ -156,12 +183,18 @@ def dispatch(store, launch_id, approved: Message, payload: bytes, *, fixture_soc
             state = 'accepted'
     except _Rejected as exc:
         state, evidence = 'rejected', str(exc)
+        permanent_rejection = exc.permanent_rejection
+        if owner_submission:
+            from .deliverability import classify_failure
+
+            if classify_failure("", evidence) == "authentication_rejection":
+                permanent_rejection = evidence
     except (Denied, OSError, sqlite3.Error) as exc:
         state = 'ambiguous' if payload_started else 'rejected'
         evidence = f'{"Payload outcome unknown" if payload_started else "Stopped before payload"}: {exc}'
 
     if handoff is None:
-        store.cancel(attempt, evidence=evidence)
+        store.cancel(attempt, evidence=evidence, permanent_rejection=permanent_rejection)
     else:
-        store.record_result(handoff, state, evidence=evidence)
+        store.record_result(handoff, state, evidence=evidence, permanent_rejection=permanent_rejection)
     return DispatchResult(attempt, state, evidence)

@@ -13,6 +13,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .database import connect, initialize, publish_new, require_schema, schema_inputs, transaction
+from .deliverability import classify_failure, sender_state
 from .validation import HEX, MESSAGE_ID, PERMANENT, email, suppression_key
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -31,6 +32,14 @@ def require(condition, reason):
 
 def canonical_json(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def owner_paused(control):
+    return control["mode"] == "owner" and bool(control["stopped"] and control["launch_epoch"])
+
+
+def _require_authentication(db):
+    require(sender_state(db)[0] == "reviewed", "Review recipient authentication evidence before release.")
 
 
 def _now():
@@ -123,10 +132,20 @@ class OperationalStore:
             require_schema(conn)
             return dict(conn.execute("SELECT * FROM control WHERE id=1").fetchone())
 
+    @staticmethod
+    def _stop_auth_failure(db, now):
+        db.execute("""UPDATE control SET stopped=1, launch_epoch=launch_epoch+1,
+                      invalidated_through=MAX(invalidated_through,?) WHERE mode='owner'""", (now,))
+
     def set_stop(self, stopped: bool, *, decision: str):
         require(isinstance(stopped, bool) and decision.strip(), "Explicit STOP decision required")
         with self._write("STOP" if stopped else "RESUME", {"decision": decision}) as (db, ctl, now, _):
-            require(stopped or ctl["mode"] == "sandbox", "Candidate is held inactive")
+            require(stopped or ctl["mode"] in ("sandbox", "owner"), "Candidate is held inactive")
+            if not stopped and ctl["mode"] == "owner":
+                _require_authentication(db)
+                require(not db.execute(
+                    "SELECT 1 FROM attempts WHERE state IN ('reserved','armed','ambiguous','quarantined') LIMIT 1"
+                ).fetchone(), "Resolve outstanding delivery attempts before resuming")
             db.execute(
                 """UPDATE control SET stopped=?, launch_epoch=launch_epoch+?,
                        invalidated_through=MAX(invalidated_through, ?) WHERE id=1""",
@@ -144,7 +163,7 @@ class OperationalStore:
         require(member_rows and all(b.strip() and email(r) == r for b, r in member_rows),
                 "Invalid campaign members")
         with self._write("CAMPAIGN_REGISTERED", {"campaign": campaign.id}) as (db, ctl, _, _):
-            require(ctl["mode"] == "sandbox", "Candidate is held inactive")
+            require(ctl["mode"] in ("sandbox", "owner"), "Candidate is held inactive")
             db.execute("INSERT INTO campaigns VALUES (?,?,?,?,?,?,?,?,?,?)", tuple(asdict(campaign).values()))
             db.executemany("INSERT INTO campaign_steps VALUES (?,?,?,?)",
                            ((campaign.id, *row) for row in step_rows))
@@ -347,27 +366,45 @@ class OperationalStore:
                     "Reconciliation transport differs from the dispatch profile")
         return row
 
-    def authorize(self, launch: Launch, *, reviewed_batch=None, expected_revision=None):
+    def authorize(self, launch: Launch, *, reviewed_batch=None, expected_revision=None, owner_review=None, resume_owner=False):
         require(all(s.strip() for s in (launch.id, launch.batch, launch.approval)), "Launch scope required")
         details = {"launch": asdict(launch)}
         if reviewed_batch is not None:
             details["reviewed_batch"] = reviewed_batch
         with self._write("LAUNCH_AUTHORIZED", details) as (db, ctl, now, rev):
-            require(ctl["mode"] == "sandbox" and not ctl["stopped"], "STOP or candidate hold is active")
             require(expected_revision is None or expected_revision == ctl["revision"], "Stale launch review")
+            if resume_owner:
+                require(ctl["mode"] == "owner" and type(expected_revision) is int, "Owner review required")
+                require(not owner_paused(ctl), "Campaign sending is paused. Resume explicitly before approving a batch.")
+                if ctl["stopped"]:
+                    db.execute("UPDATE control SET stopped=0 WHERE id=1")
+                    details["owner_resumed"] = True
+            else:
+                require(ctl["mode"] in ("sandbox", "owner") and not ctl["stopped"], "STOP or candidate hold is active")
             require(now > ctl["invalidated_through"], "Launch must postdate invalidation")
             policy = db.execute("SELECT * FROM campaigns WHERE id=?", (launch.campaign,)).fetchone()
             require(policy, "Unknown frozen campaign")
-            rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"], sender=policy["sender"],
-                                       require_reviewed=reviewed_batch is not None,
-                                       mailbox_format="leadforge-imap-capture-v2" if reviewed_batch is not None else None)
+            if ctl["mode"] == "owner":
+                _require_authentication(db)
+                require(reviewed_batch is not None and isinstance(owner_review, dict)
+                        and isinstance(owner_review.get("history"), str)
+                        and 0 < len(owner_review["history"].strip()) <= 1024
+                        and isinstance(owner_review.get("provider_basis"), str), "Owner history review required")
+                review = canonical_json(owner_review)
+                details.update(owner_review=owner_review, operator_uid=os.geteuid())
+            else:
+                require(owner_review is None, "Owner review requires an owner database")
+                rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"], sender=policy["sender"],
+                                           require_reviewed=reviewed_batch is not None,
+                                           mailbox_format="leadforge-imap-capture-v2" if reviewed_batch is not None else None)
+                review = rec["id"]
             if reviewed_batch is not None:
                 self._check_reviewed_batch(db, ctl, now, launch, policy, reviewed_batch, expected_revision)
             db.execute(
                 "INSERT INTO launch_authorizations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (launch.id, launch.campaign, launch.step, launch.batch, launch.batch_cap,
                  launch.daily_cap, now, launch.expires_at, launch.start_minute, launch.end_minute,
-                 ctl["launch_epoch"], rec["id"], launch.approval, rev),
+                 ctl["launch_epoch"], review, launch.approval, rev),
             )
 
     @staticmethod
@@ -397,28 +434,59 @@ class OperationalStore:
                 "Unresolved reservation")
 
     @staticmethod
-    def _suppress(db, kind, value, classification, proof, now):
+    def _suppress(db, kind, value, classification, proof, now, *, reason=None):
         require(suppression_key(kind, value) == value and classification in PERMANENT
                 and proof.strip(), "Invalid permanent suppression")
         db.execute(
             """INSERT INTO permanent_suppressions(kind,value,classification,raw_reason,source,added_utc)
                VALUES (?,?,?,?,?,?) ON CONFLICT(kind,value,classification) DO NOTHING""",
-            (kind, value, classification, classification, proof, datetime.fromtimestamp(now, timezone.utc).isoformat()),
+            (kind, value, classification, reason or classification, proof,
+             datetime.fromtimestamp(now, timezone.utc).isoformat()),
         )
 
     def suppress(self, kind, value, classification, *, evidence):
         with self._write("PERMANENT_SUPPRESSION", {
             "kind": kind, "value": value, "classification": classification, "evidence": evidence,
         }) as (db, ctl, now, _rev):
-            require(ctl["mode"] == "sandbox", "Candidate is held inactive")
+            require(ctl["mode"] in ("sandbox", "owner"), "Candidate is held inactive")
             self._suppress(db, kind, value, classification, evidence, now)
+
+    def record_owner_dsn(self, *, event_id, message_id, recipient, received_at, action, status,
+                         subject, diagnostic, remote_mta, evidence_ref):
+        failure = classify_failure(status, diagnostic)
+        details = dict(diagnostic=diagnostic, remote_mta=remote_mta, source=evidence_ref, failure_class=failure)
+        proof = canonical_json(details)
+        event = dict(details, event_id=event_id, message_id=message_id)
+        with self._write("OWNER_DSN", event) as (db, ctl, now, _):
+            require(ctl["mode"] == "owner", "Owner store required for campaign DSN")
+            row = db.execute(
+                "SELECT business FROM messages JOIN acceptances ON messages.id=acceptances.message_id "
+                "WHERE messages.id=? AND recipient=? AND historical=0", (message_id, recipient),
+            ).fetchone()
+            require(row, "DSN does not match an accepted campaign message")
+            inserted = db.execute(
+                """INSERT INTO mailbox_events(event_id,ts_utc,event_type,business_id,recipient,
+                       matched_message_id,matched_by,dsn_action,dsn_status,subject,note)
+                   VALUES (?,?,?,?,?,?,'message_id',?,?,?,?) ON CONFLICT(event_id) DO NOTHING""",
+                (event_id, received_at, f"DSN_{action.upper()}", row["business"], recipient, message_id,
+                 action, status, subject, proof),
+            )
+            if not inserted.rowcount:
+                event["duplicate"] = True
+                return
+            if failure == "authentication_rejection":
+                self._stop_auth_failure(db, now)
+            if action == "failed" and status.startswith("5.") and failure not in (
+                    "authentication_rejection", "rate_limit"):
+                self._suppress(db, "email", recipient, "HARD_BOUNCE_5XX", f"mailbox_events:{event_id}",
+                               now, reason=diagnostic or status)
 
     def exclude_prior_contact(self, recipient, *, evidence, business=None):
         require(email(recipient) == recipient and evidence.strip(), "Prior contact evidence required")
         with self._write(
             "PRIOR_CONTACT", {"recipient": recipient, "business": business, "evidence": evidence},
         ) as (db, ctl, _, rev):
-            require(ctl["mode"] == "sandbox", "Candidate is held inactive")
+            require(ctl["mode"] in ("sandbox", "owner"), "Candidate is held inactive")
             db.execute(
                 "INSERT INTO prior_contacts(business_id,recipient,domain,source) VALUES (?,?,?,?)",
                 (business, recipient, recipient.rsplit("@", 1)[1], f"operational_events:{rev}"),
@@ -426,7 +494,7 @@ class OperationalStore:
 
     def _gate(self, db, ctl, now, launch_id, message, *, own=None, armed=False, require_reviewed=False,
               mailbox_format=None, mailbox_login=None):
-        require(ctl["mode"] == "sandbox" and not ctl["stopped"], "STOP or candidate hold is active")
+        require(ctl["mode"] in ("sandbox", "owner") and not ctl["stopped"], "STOP or candidate hold is active")
         most_recent = db.execute("SELECT MAX(ts) FROM operational_events").fetchone()[0]
         require(most_recent is None or now >= most_recent, "Clock moved backwards")
         launch = db.execute("SELECT * FROM launch_authorizations WHERE id=?", (launch_id,)).fetchone()
@@ -461,10 +529,15 @@ class OperationalStore:
             require_reviewed = True
             mailbox_format = "leadforge-imap-capture-v2"
         policy = db.execute("SELECT * FROM campaigns WHERE id=?", (campaign,)).fetchone()
-        rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"], sender=policy["sender"],
-                                   require_reviewed=require_reviewed, mailbox_format=mailbox_format,
-                                   mailbox_login=mailbox_login)
-        require(rec["id"] == launch["reconciliation"], "Reconciliation changed since launch approval")
+        if ctl["mode"] == "owner":
+            _require_authentication(db)
+            require(event[0] is not None and launch["step"] == 1 and launch["owner_review"],
+                    "Owner dispatch requires a reviewed first-touch batch")
+        else:
+            rec = self._reconciliation(db, ctl, now, policy["max_reconcile_age"], sender=policy["sender"],
+                                       require_reviewed=require_reviewed, mailbox_format=mailbox_format,
+                                       mailbox_login=mailbox_login)
+            require(rec["id"] == launch["reconciliation"], "Reconciliation changed since launch approval")
         local = datetime.fromtimestamp(now, IST)
         minute = local.hour * 60 + local.minute
         require(policy["weekdays"] & (1 << local.weekday())
@@ -641,11 +714,26 @@ class OperationalStore:
             db.execute("INSERT INTO acceptances VALUES (?,?,?)", (row["message_id"], accepted_at, proof))
         db.execute("UPDATE attempts SET state=?, updated_at=? WHERE id=?", (state, now, attempt))
 
-    def cancel(self, attempt, *, evidence):
-        with self._write("ATTEMPT_CANCELLED", {"attempt": attempt, "evidence": evidence}) as (db, _, now, _):
+    def cancel(self, attempt, *, evidence, permanent_rejection=None):
+        with self._write("ATTEMPT_CANCELLED", {"attempt": attempt, "evidence": evidence}) as (db, _, now, revision):
             self._outcome(db, attempt, "rejected", evidence, now, allowed={"reserved"})
+            self._suppress_rejection(db, attempt, permanent_rejection, now, revision)
 
-    def record_result(self, handoff, state, *, evidence):
+    @staticmethod
+    def _suppress_rejection(db, attempt, diagnostic, now, revision):
+        if diagnostic:
+            owner_mode = db.execute("SELECT mode FROM control").fetchone()[0] == "owner"
+            failure = classify_failure("", diagnostic) if owner_mode else None
+            if failure == "authentication_rejection":
+                OperationalStore._stop_auth_failure(db, now)
+                return
+            if failure == "rate_limit":
+                return
+            recipient = db.execute("SELECT recipient FROM attempts WHERE id=?", (attempt,)).fetchone()[0]
+            OperationalStore._suppress(db, "email", recipient, "HARD_BOUNCE_5XX",
+                                       f"operational_events:{revision}", now, reason=diagnostic)
+
+    def record_result(self, handoff, state, *, evidence, permanent_rejection=None):
         with self._handoff_lock:
             require(handoff.pid == os.getpid() and self._handoffs.get(handoff.attempt) is handoff
                     and not handoff.in_progress and state in {"accepted", "rejected", "ambiguous"}
@@ -653,6 +741,8 @@ class OperationalStore:
             # A definitive pre-payload failure can retire an armed handle before fence entry.
             handoff.used = True
             details = {"attempt": handoff.attempt, "state": state, "evidence": evidence}
-            with self._write("TRANSMISSION_RESULT", details) as (db, _, now, _):
+            with self._write("TRANSMISSION_RESULT", details) as (db, _, now, revision):
+                require(permanent_rejection is None or state == "rejected", "Suppression requires rejection")
                 self._outcome(db, handoff.attempt, state, evidence, now, allowed={"armed"})
+                self._suppress_rejection(db, handoff.attempt, permanent_rejection, now, revision)
             del self._handoffs[handoff.attempt]

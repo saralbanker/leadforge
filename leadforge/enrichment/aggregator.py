@@ -261,7 +261,7 @@ class EmailCandidateAggregator:
             mx_hosts = tuple(
                 sorted(ex.rstrip(".") for ex in raw_exchanges if ex and ex != "." and "." in ex.rstrip("."))
             )
-            if any(ex == "." for ex in raw_exchanges) and not mx_hosts:
+            if any(ex == "." for ex in raw_exchanges):
                 res = DomainValidationResult(dom, DOMAIN_NULL_MX, False, (), "RFC 7505 Null MX")
             elif mx_hosts:
                 res = DomainValidationResult(dom, DOMAIN_MX_VALID, True, mx_hosts)
