@@ -156,7 +156,7 @@ export default function InboxTab({ apiBase, onChanged }) {
               ))}
             </select>
             <input className="form-input" required placeholder="Evidence reference (required)" value={suppEvidence} onChange={(e) => setSuppEvidence(e.target.value)} />
-            <button type="submit" className="btn-secondary" disabled={busy || data?.mode !== 'sandbox'} style={{ width: 'fit-content' }}>
+            <button type="submit" className="btn-secondary" disabled={busy || !['sandbox', 'owner'].includes(data?.mode)} style={{ width: 'fit-content' }}>
               Record Suppression
             </button>
           </form>

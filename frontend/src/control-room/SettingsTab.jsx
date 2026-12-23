@@ -86,7 +86,7 @@ export default function SettingsTab({ apiBase, onChanged }) {
           <div>Operational DB: <strong>{runtime?.operational_db || 'not configured'}</strong></div>
           <div>Source DB: <strong>{runtime?.source_db || 'not configured'}</strong></div>
           <div>Credentials Exposed: <strong style={{ color: '#10b981' }}>NO</strong></div>
-          <div>Production Scheduling: <strong style={{ color: '#f87171' }}>DISABLED</strong></div>
+          <div>Batch controls are available in <a href="#outreach">Outreach</a>.</div>
         </div>
       </section>
 
@@ -100,10 +100,11 @@ export default function SettingsTab({ apiBase, onChanged }) {
               {keys.map((key) => (
                 <div key={key} style={{ display: 'grid', gridTemplateColumns: '240px 1fr auto', gap: '0.75rem', alignItems: 'center' }}>
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: '0.82rem' }}>{key}</div>
+                    <label htmlFor={'setting-'+key} style={{ fontWeight: 600, fontSize: '0.82rem' }}>{key}</label>
                     <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{settings[key].description}</div>
                   </div>
                   <input
+                    id={'setting-'+key}
                     className="form-input"
                     value={edited[key] ?? ''}
                     onChange={(e) => setEdited({ ...edited, [key]: e.target.value })}

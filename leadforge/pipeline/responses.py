@@ -147,7 +147,7 @@ def apply_response_event(
     suppressed_in_op = False
     if verdict.requires_suppression and operational_store is not None and "@" in (sender_email or ""):
         op_status = operational_store.status()
-        if op_status.get("mode") == "sandbox":
+        if op_status.get("mode") in ("sandbox", "owner"):
             proof = evidence_ref or f"opt_out:{sender_email}:{verdict.rule_id}"
             operational_store.suppress("email", sender_email.strip().lower(), "UNSUBSCRIBE", evidence=proof)
             suppressed_in_op = True

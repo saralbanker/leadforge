@@ -240,11 +240,12 @@ def _read_operational_snapshot(op_path: Optional[Path]) -> Dict[str, Any]:
                        FROM campaigns c ORDER BY c.id"""
                 ).fetchall()
             ]
+            reconciliation = "NULL AS reconciliation" if sched["mode"] == "owner" else "reconciliation"
             launches = [
                 dict(r)
                 for r in db.execute(
-                    """SELECT id, campaign, step, batch, batch_cap, daily_cap, issued_at, expires_at,
-                              launch_epoch, reconciliation, approval, revision
+                    f"""SELECT id, campaign, step, batch, batch_cap, daily_cap, issued_at, expires_at,
+                              launch_epoch, {reconciliation}, approval, revision
                        FROM launch_authorizations ORDER BY revision DESC LIMIT 20"""
                 ).fetchall()
             ]
@@ -297,7 +298,7 @@ def _read_operational_snapshot(op_path: Optional[Path]) -> Dict[str, Any]:
                     "revision": r["revision"],
                     "kind": r["kind"],
                     "ts": r["ts"],
-                    "details": json.loads(r["details"]) if r["details"] else {},
+                    "details": json.loads(r["details"]) if r["details"] and sched["mode"] != "owner" else {},
                 }
                 for r in db.execute(
                     "SELECT revision, kind, ts, details FROM operational_events ORDER BY revision DESC LIMIT 30"
@@ -372,7 +373,7 @@ def create_control_room_router(
         sched = op["status"] or {}
         return {
             "ok": True,
-            "production_enabled": False,
+            "production_enabled": bool((op["status"] or {}).get("production_enabled")),
             "campaign": ws.campaign_capacity_status(),
             "discovery": {
                 "last_run_utc": _sv("discovery.last_run_utc"),
@@ -408,7 +409,7 @@ def create_control_room_router(
         def _sv(k: str, d: str = "") -> str:
             return settings[k]["value"] if k in settings else d
         return {
-            "production_enabled": False,
+            "production_enabled": bool((op["status"] or {}).get("production_enabled")),
             "campaign": ws.campaign_capacity_status(),
             "discovery": {
                 "last_run_utc": _sv("discovery.last_run_utc"),
@@ -841,7 +842,7 @@ def create_control_room_router(
         ]
         return {
             **op,
-            "production_enabled": False,
+            "production_enabled": bool((op["status"] or {}).get("production_enabled")),
             "campaign": ws.campaign_capacity_status(),
             "approved_drafts": approved_drafts,
         }
@@ -930,6 +931,8 @@ def create_control_room_router(
             raise HTTPException(status_code=400, detail="Operational SQLite store is not configured")
         store = OperationalStore(op_path)
         try:
+            if store.status()["mode"] == "owner":
+                raise Denied("Resume owner outreach from the local CLI")
             store.set_stop(False, decision=req.decision)
             _ws().log_activity("resume", f"Sandbox resumed (still requires fresh reviewed launch): {req.decision}")
             return {"status": scheduler.status(store), "production_enabled": False}

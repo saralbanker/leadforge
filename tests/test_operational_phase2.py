@@ -726,6 +726,53 @@ def test_same_batch_preallocated_id_pacing_and_caps_survive_restart(authorized, 
     assert len(rows(store.path, "SELECT * FROM reservations")) == 2
 
 
+def test_pause_blocks_followup_and_retry_through_dispatch_after_restart(authorized, provider):
+    store, clock = authorized
+    first, refused = serialized(), serialized(2)
+    server = provider[2](smtp)
+    assert send(store, provider, first).state == "accepted"
+    assert server.result(timeout=5)[1] == first[1]
+    clock[0] += 3
+    server = provider[2](lambda wire, reader: smtp(wire, reader, reject_at=b"RCPT TO:"))
+    assert send(store, provider, refused).state == "rejected"
+    assert not server.result(timeout=5)[1]
+    clock[0] += 5
+    store.authorize(launch(key="followup", step=2))
+    store.set_stop(True, decision="Fixture delivery review")
+    reopened = OperationalStore(store.path)
+    followup = serialized(step=2, parent=first[0].id)
+    retry = replace(refused[0], id="retry@example.test")
+    retry_bytes = refused[1].replace(refused[0].id.encode(), retry.id.encode())
+    retry = replace(retry, payload_sha256=digest(retry_bytes))
+    for launch_id, message in (("followup", followup), ("launch", (retry, retry_bytes))):
+        with pytest.raises(Denied, match="STOP"):
+            send(reopened, provider, message, launch_id=launch_id)
+    assert rows(store.path, "SELECT state FROM attempts ORDER BY started_at") == [("accepted",), ("rejected",)]
+
+
+@pytest.mark.parametrize(("reply", "suppressed"), [
+    (b"554-5.7.1 Policy refused\r\n554 5.7.1 Contact recipient administrator\r\n", True),
+    (b"451 4.7.1 Try again later\r\n", False),
+])
+def test_smtp_refusal_retains_diagnostic_and_blocks_only_permanent_failure(authorized, provider, reply, suppressed):
+    store, clock = authorized
+    approved, raw = serialized()
+    server = provider[2](lambda wire, reader: smtp(wire, reader, final=reply))
+    result = send(store, provider, (approved, raw))
+    assert result.state == "rejected"
+    assert reply.decode().rstrip().replace("\r\n", "\n") in result.evidence
+    assert server.result(timeout=5)[1] == raw
+    assert rows(store.path, "SELECT COUNT(*) FROM acceptances") == [(0,)]
+    clock[0] += 3
+    if suppressed:
+        assert rows(store.path, "SELECT classification,raw_reason FROM permanent_suppressions") == [
+            ("HARD_BOUNCE_5XX", reply.decode().rstrip().replace("\r\n", "\n"))]
+        with pytest.raises(Denied, match="Permanent suppression"):
+            send(OperationalStore(store.path), provider, serialized(body="Different copy"))
+    else:
+        assert rows(store.path, "SELECT * FROM permanent_suppressions") == []
+
+
 def test_phase2_rejects_store_fixture_scan_and_wrong_mailbox(tmp_path, provider):
     store = make_store(tmp_path / "store.db")
     store.authorize(launch())

@@ -16,9 +16,10 @@ from datetime import date, datetime, timedelta, timezone
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
-from email.utils import format_datetime, parseaddr
+from email.utils import format_datetime, parseaddr, parsedate_to_datetime
 import imaplib
 import json
+import os
 from pathlib import Path
 import re
 import smtplib
@@ -28,8 +29,11 @@ import time
 from typing import Any, Dict, Optional, Sequence
 from uuid import uuid4
 
+from leadforge.operational import owner, reconcile
+from leadforge.operational.database import connect
 from leadforge.operational.provider import load_env_secret
-from leadforge.operational.store import IST, OperationalStore
+from leadforge.operational.store import Denied, IST, OperationalStore
+from leadforge.operational.synthetic import message_id
 from leadforge.utils import clean_text
 
 from .responses import apply_response_event
@@ -94,26 +98,28 @@ def _is_dsn_message(mail: EmailMessage) -> bool:
     sender = parseaddr(str(mail.get("From") or ""))[1].lower()
     if sender.startswith(("mailer-daemon@", "postmaster@")):
         return True
-    return any(p.get_content_type() == "message/delivery-status" for p in mail.walk())
+    return any(p.get_content_type() in reconcile.DSN_PARTS for p in mail.walk())
 
 
-def _extract_dsn_recipient_and_mid(mail: EmailMessage) -> tuple[str, str]:
-    target_rcpt = ""
-    orig_mid = ""
-    for part in mail.walk():
-        if part.get_content_type() == "message/delivery-status":
-            raw = part.get_payload(decode=True)
-            text = raw.decode("utf-8", errors="replace") if raw else str(part)
-            m = re.search(r"Final-Recipient:\s*rfc822;\s*([^\s<>]+)", text, re.IGNORECASE)
-            if m:
-                target_rcpt = m.group(1).strip().lower()
-        elif part.get_content_type() in {"text/rfc822-headers", "message/rfc822"}:
-            raw = part.get_payload(decode=True)
-            text = raw.decode("utf-8", errors="replace") if raw else str(part)
-            m = re.search(r"Message-ID:\s*<([^>]+)>", text, re.IGNORECASE)
-            if m:
-                orig_mid = m.group(1).strip().lower()
-    return target_rcpt, orig_mid
+def record_campaign_dsn(store: OperationalStore, mail: EmailMessage, *, evidence_ref: str):
+    """Record an exact DSN match against the owner's durable SMTP acceptances."""
+    settings = owner._settings(store)
+    with closing(connect(store.path, readonly=True)) as db:
+        accepted = reconcile._accepted_index(db, settings["sender"])
+    try:
+        event_id = message_id(mail)
+        mid, identity, action, status, diagnostic, remote = reconcile._dsn_effect(
+            mail, accepted, None, synthetic=False)
+        received = parsedate_to_datetime(str(mail.get("Date", "")))
+        if received.tzinfo is None:
+            return None
+    except (Denied, ValueError):
+        return None
+    store.record_owner_dsn(event_id=event_id, message_id=mid, recipient=identity["recipient"],
+                           received_at=received.astimezone(timezone.utc).isoformat(), action=action,
+                           status=status, subject=str(mail.get("Subject", "")), diagnostic=diagnostic,
+                           remote_mta=remote, evidence_ref=evidence_ref)
+    return dict(category=f"DSN_{action.upper()}", original_message_id=mid, status=status)
 
 
 def _known_targets(ws: WorkspaceStore) -> Dict[str, Any]:
@@ -180,6 +186,7 @@ def process_raw_message(
     uidvalidity: str = "0",
     uid: str = "0",
     operational_store: Optional[OperationalStore] = None,
+    owner_store: Optional[OperationalStore] = None,
 ) -> Dict[str, Any]:
     """Associate and classify one raw RFC822 message (used by both live monitor & tests)."""
     ensure_monitor_tables(ws)
@@ -202,7 +209,7 @@ def process_raw_message(
         if dmid and (dmid == in_reply_to or dmid in references):
             matched_diag = drow
             break
-    if matched_diag is not None:
+    if matched_diag is not None and not is_dsn:
         headers_summary = {
             "from": str(mail.get("From") or ""),
             "to": str(mail.get("To") or ""),
@@ -229,23 +236,13 @@ def process_raw_message(
         )
         return {"status": "matched_diagnostic", "message_id": mid, "original_message_id": matched_diag["message_id"]}
 
-    # 2. Check DSN matching a known prospect or diagnostic
+    # 2. Match DSNs against the actual sender's accepted-message ledger.
     if is_dsn:
-        dsn_rcpt, orig_mid = _extract_dsn_recipient_and_mid(mail)
-        target_email = dsn_rcpt if dsn_rcpt in targets["prospect_emails"] else ""
-        if target_email:
-            res = apply_response_event(
-                ws,
-                sender_email=target_email,
-                subject=subject,
-                body=body,
-                is_dsn=True,
-                operational_store=operational_store,
-                evidence_ref=f"imap:{folder}:{uidvalidity}:{uid}:{mid}",
-            )
+        res = record_campaign_dsn(owner_store, mail, evidence_ref=f"imap:{folder}:{uidvalidity}:{uid}:{mid}") if owner_store else None
+        if res:
             _mark_processed(
                 ws, folder=folder, uidvalidity=uidvalidity, uid=uid, message_id=mid,
-                sender_email=sender, matched_kind="prospect_dsn", classification=res["category"],
+                sender_email=sender, matched_kind="campaign_dsn", classification=res["category"],
             )
             return {"status": "processed_dsn", "result": res}
         _mark_processed(
@@ -289,6 +286,7 @@ def poll_gmail_inbox(
     port: int = 993,
     since_date: Optional[str] = None,
     operational_db: Optional[str | Path] = None,
+    owner_db: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Read-only poll of current-campaign INBOX and Sent diagnostic confirmation."""
     ensure_monitor_tables(ws)
@@ -302,6 +300,12 @@ def poll_gmail_inbox(
     op_store = None
     if operational_db and Path(operational_db).exists():
         op_store = OperationalStore(operational_db)
+    owner_store = None
+    if owner_db and Path(owner_db).exists():
+        candidate = OperationalStore(owner_db)
+        settings = owner._settings(candidate)
+        if settings["workspace"] == str(ws.path.resolve()) and settings["login"] == login.lower():
+            owner_store = candidate
 
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -363,6 +367,7 @@ def poll_gmail_inbox(
                     uidvalidity=uidvalidity,
                     uid=uid_str,
                     operational_store=op_store,
+                    owner_store=owner_store,
                 )
                 st = outcome["status"]
                 if st == "processed_reply":
@@ -492,6 +497,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--workspace-db", required=True)
     parser.add_argument("--operational-db")
+    parser.add_argument("--owner-db", type=Path)
     parser.add_argument("--env-file", default="/mnt/data/projects/leadforge/leadforge/.env")
     parser.add_argument("--login", default="orvionstudio.co@gmail.com")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -513,6 +519,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             login=args.login,
             since_date=args.since,
             operational_db=args.operational_db,
+            owner_db=args.owner_db or Path(os.getenv("LEADFORGE_OWNER_DIR", "~/.local/share/leadforge/owner"))
+            .expanduser() / "owner.db",
         )
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "ok" else 1

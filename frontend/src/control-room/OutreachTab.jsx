@@ -127,7 +127,7 @@ export default function OutreachTab({ apiBase, onChanged }) {
               <div className="detail-row"><span>Mode:</span><strong>{sched.mode}</strong></div>
               <div className="detail-row"><span>State:</span><strong>{sched.state}</strong></div>
               <div className="detail-row"><span>STOP Active:</span><strong style={{ color: sched.stopped ? '#f87171' : '#10b981' }}>{sched.stopped ? 'YES (HELD)' : 'NO'}</strong></div>
-              <div className="detail-row"><span>Production Scheduling:</span><strong style={{ color: '#f87171' }}>DISABLED</strong></div>
+              <div className="detail-row"><span>Owner sending:</span><strong style={{ color: '#f87171' }}>{sched.production_enabled ? 'Enabled' : 'Disabled'}</strong></div>
               <div className="detail-row"><Clock size={14} /><span>Schedule:</span><strong>{(sched.days || []).join('/')} {(sched.window_ist || []).join('–')} IST</strong></div>
               <div className="detail-row"><span>Daily Cap / Used:</span><strong>{sched.daily_used} / {sched.daily_cap} (max {sched.max_daily_cap})</strong></div>
               <div className="detail-row"><span>Pacing:</span><strong>{sched.pacing_seconds}s</strong></div>
@@ -144,7 +144,7 @@ export default function OutreachTab({ apiBase, onChanged }) {
                 </button>
               </div>
               <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
-                Held production candidates refuse resume. Dispatch execution remains CLI-only under separate authorization.
+                Use Outreach to review and send an owner batch. This page manages rehearsal campaigns.
               </div>
             </div>
           </div>

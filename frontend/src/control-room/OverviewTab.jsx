@@ -50,7 +50,7 @@ export default function OverviewTab({ data, onRefresh, onNavigate }) {
             mode: {op.mode || 'none'}
           </span>
           <span className="status-badge status-badge-failed">
-            production: disabled
+            {data?.production_enabled ? 'Owner mode' : 'Sending disabled'}
           </span>
         </div>
         <button className="btn-secondary" onClick={onRefresh}>

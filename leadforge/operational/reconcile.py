@@ -23,6 +23,7 @@ SCAN_TIMEOUT = 10.0
 MAX_UID = 2**32 - 1
 TCP_CAPTURE = "leadforge-imap-capture-v2"
 DSN_STATUS = re.compile(r'[45]\.\d{1,3}\.\d{1,3}')
+DSN_PARTS = {'message/delivery-status', 'message/global-delivery-status'}
 UNRESOLVED = frozenset({'reserved', 'armed', 'ambiguous', 'quarantined'})
 
 
@@ -184,7 +185,7 @@ def _sent_identity(mail, account, *, synthetic):
 def _is_dsn(mail):
     return (mail.get_content_type() == 'multipart/report'
             and mail.get_param('report-type') == 'delivery-status') or any(
-        part.get_content_type() == 'message/delivery-status' for part in mail.walk()
+        part.get_content_type() in DSN_PARTS for part in mail.walk()
     ) or str(mail.get('From', '')).lower().lstrip('<').startswith(('mailer-daemon@', 'postmaster@'))
 
 
@@ -198,18 +199,26 @@ def _dsn_effect(mail, accepted, sent_proofs, *, synthetic):
     require(mail.get_content_type() == 'multipart/report' and mail.get_param('report-type') == 'delivery-status'
             and not any(part.defects for part in mail.walk()), 'Malformed delivery-status report')
     parts = list(mail.iter_parts())
-    reports = [part for part in parts if part.get_content_type() == 'message/delivery-status']
+    reports = [part for part in parts if part.get_content_type() in DSN_PARTS]
     require(len(reports) == 1, 'DSN must contain one delivery-status part')
     original = _dsn_original(parts)
     mid = message_id(original)
     identity = accepted.get(mid)
-    require(identity and mid in sent_proofs, 'DSN lacks an exact accepted Sent identity')
+    require(identity and (sent_proofs is None or mid in sent_proofs), 'DSN lacks an exact accepted Sent identity')
     if original.get_all('From'):
         require(address_header(original, 'From', synthetic=synthetic) == identity['sender'], 'DSN original sender conflicts with Sent')
     if original.get_all('To'):
         require(address_header(original, 'To', synthetic=synthetic) == identity['recipient'], 'DSN original recipient conflicts with Sent')
     entries = []
-    for block in reports[0].get_payload():
+    blocks = reports[0].get_payload()
+    require(isinstance(blocks, list), 'Invalid delivery-status blocks')
+    if reports[0].get_content_type() == 'message/global-delivery-status':
+        # Python's email parser can leave the UTF-8 recipient blocks in the first block's body.
+        payload = blocks[0].get_payload() if blocks else None
+        if isinstance(payload, str) and payload.strip():
+            blocks = blocks + [parse_mail(block.encode('utf-8'))
+                               for block in re.split(r'\r?\n\r?\n', payload.strip())]
+    for block in blocks:
         named = set()
         for name in ('Final-Recipient', 'Original-Recipient'):
             value = header(block, name, optional=True)
@@ -221,12 +230,14 @@ def _dsn_effect(mail, accepted, sent_proofs, *, synthetic):
             require(len(named) == 1, 'Conflicting names in the recipient DSN block')
             action = str(header(block, 'Action')).strip().lower()
             status = str(header(block, 'Status')).strip()
-            entries.append((action, status))
+            diagnostic = str(header(block, 'Diagnostic-Code', optional=True) or '')
+            remote = str(header(block, 'Remote-MTA', optional=True) or '')
+            entries.append((action, status, diagnostic, remote))
     require(entries and len(set(entries)) == 1, 'Missing or conflicting recipient-specific DSN blocks')
-    action, status = entries[0]
+    action, status, diagnostic, remote = entries[0]
     require(DSN_STATUS.fullmatch(status) and (action == 'failed' or (action == 'delayed' and status[0] == '4')),
             'Unclassified recipient-specific DSN status')
-    return mid, identity, action, status
+    return mid, identity, action, status, diagnostic, remote
 
 
 def _accepted_index(db, account):
@@ -305,7 +316,7 @@ class _Review:
         if item.key in self.open_quarantine:
             self.effects['dispositions'][item.key] = proof
 
-    def record_inbound(self, item, mail, mid, identity, category, *, action='', status=''):
+    def record_inbound(self, item, mail, mid, identity, category, *, action='', status='', note=None):
         inbound_mid = message_id(mail, optional=True)
         event_id = inbound_mid or 'operational:' + item.evidence['raw_sha256']
         # Legacy Message-IDs were normalized to lowercase on import.
@@ -318,16 +329,19 @@ class _Review:
             timestamp=item.evidence['internaldate'], event_type=category,
             business_id=identity['business'] or '', recipient=identity['recipient'],
             matched_message_id=mid, dsn_action=action, dsn_status=status,
-            subject=str(mail.get('Subject', '')), note=item.key,
+            subject=str(mail.get('Subject', '')), note=note or item.key,
         ))
 
     def inbound(self, item, mail):
         if _is_dsn(mail):
-            mid, identity, action, status = _dsn_effect(mail, self.accepted, self.sent_proofs, synthetic=self.synthetic)
+            mid, identity, action, status, diagnostic, remote = _dsn_effect(
+                mail, self.accepted, self.sent_proofs, synthetic=self.synthetic)
             recipient = identity['recipient']
             proof = _evidence(item, original_message_id=mid, recipient=recipient, action=action, status=status,
+                              diagnostic=diagnostic, remote_mta=remote,
                               sent_source=self.sent_proofs[mid], accepted_source=identity['acceptance_evidence'])
-            self.record_inbound(item, mail, mid, identity, f'DSN_{action.upper()}', action=action, status=status)
+            self.record_inbound(item, mail, mid, identity, f'DSN_{action.upper()}', action=action, status=status,
+                                note=proof)
             if action == 'failed' and status.startswith('5.'):
                 self.effects['suppressions'].append(('email', recipient, 'HARD_BOUNCE_5XX', proof))
             if identity['campaign'] is not None:

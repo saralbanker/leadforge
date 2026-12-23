@@ -94,7 +94,7 @@ def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_dat
                        date=batch_date.isoformat(), daily_cap=daily_cap, messages=messages))
 
 
-def authorize(store, raw, *, reviewed_sha256, expected_revision, decision):
+def authorize(store, raw, *, reviewed_sha256, expected_revision, decision, owner_review=None, resume_owner=False):
     """Freeze the ordered identities and exact draft bytes in the SQLite launch transaction."""
     require(digest(raw) == reviewed_sha256, "Reviewed batch digest differs from supplied bytes")
     batch = decode(raw)
@@ -121,7 +121,7 @@ def authorize(store, raw, *, reviewed_sha256, expected_revision, decision):
     launch = Launch(batch["launch"], batch["campaign"], 1, batch["launch"], len(identities),
                     batch["daily_cap"], close, START_MINUTE, END_MINUTE, decision)
     store.authorize(launch, reviewed_batch={**batch, "sha256": reviewed_sha256},
-                    expected_revision=expected_revision)
+                    expected_revision=expected_revision, owner_review=owner_review, resume_owner=resume_owner)
     return {"launch": launch.id, "reviewed_sha256": reviewed_sha256}
 
 
@@ -149,10 +149,13 @@ def _snapshot(store, connection=None):
                               ORDER BY revision DESC LIMIT 1""").fetchone()
         batch = decode(event[0].encode()) if event else None
         result = dict(format="leadforge-scheduler-status-v1", mode=control["mode"], revision=control["revision"],
+                      paused=persistence.owner_paused(control),
                       launch_epoch=control["launch_epoch"], stopped=bool(control["stopped"]),
-                      production_enabled=False, date_ist=local.date().isoformat(), window_ist=["10:00", "17:00"],
+                      production_enabled=control["mode"] == "owner" and not control["stopped"],
+                      date_ist=local.date().isoformat(), window_ist=["10:00", "17:00"],
                       days=["Mon", "Tue", "Wed", "Thu", "Fri"], daily_cap=control["daily_cap"],
-                      daily_used=used, max_daily_cap=MAX_CAP, pacing_seconds=control["pacing_seconds"],
+                      daily_used=used, max_daily_cap=20 if control["mode"] == "owner" else MAX_CAP,
+                      pacing_seconds=control["pacing_seconds"],
                       reconciliation=dict(reconciliation) if reconciliation else None, quarantine=quarantine,
                       unresolved_attempts=unresolved, launch=None, batch=None, next_eligible_at=None)
         next_item = None
@@ -166,7 +169,7 @@ def _snapshot(store, connection=None):
                     next_item = item
                 states[attempt["state"] if attempt else "pending"] += 1
             result["batch"] = {"sha256": batch["sha256"], "states": states, "date_ist": batch["date"]}
-        if control["mode"] != "sandbox" or control["stopped"]:
+        if control["mode"] not in ("sandbox", "owner") or control["stopped"]:
             result.update(state="held", reason="STOP or candidate hold is active")
         elif quarantine or unresolved:
             result.update(state="blocked", reason="Unresolved quarantine or transmission")
