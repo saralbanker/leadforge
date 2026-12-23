@@ -299,7 +299,6 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
   const size = 6;
   const start = Math.min(page, Math.max(0, Math.ceil(filtered.length / size) - 1)) * size;
   const active = info?.running || step === 3;
-  const needsTerms = ready && needBasis && !basis.trim();
   const total = batch && step ? batch.messages.length : count;
   const reset = () => {
     setStep(0);
@@ -422,11 +421,9 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
               <button
                 className="lf-btn primary"
                 disabled={busy || (ready && !count)}
-                onClick={() =>
-                  needsTerms ? document.querySelector('.lf-basis textarea')?.focus() : prepare()
-                }
+                onClick={prepare}
               >
-                {!ready ? 'Set up sender' : needsTerms ? 'Add approval' : 'Review emails'}
+                {!ready ? 'Set up sender' : 'Review emails'}
                 <ArrowRight size={16} />
               </button>
             </div>
@@ -674,11 +671,11 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
               </div>
               {step === 0 && ready && needBasis && (
                 <label className="lf-basis">
-                  Provider approval reference
+                  Provider approval reference (optional)
                   <textarea
                     maxLength={1024}
                     value={basis}
-                    placeholder="Terms or approval covering these contacts"
+                    placeholder="Optional terms or approval reference"
                     onChange={(e) => setBasis(e.target.value)}
                   />
                 </label>
@@ -689,7 +686,7 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
               {step === 0 && (
                 <button
                   className="lf-btn primary"
-                  disabled={busy || (ready && (!count || count > max || needsTerms))}
+                  disabled={busy || (ready && (!count || count > max))}
                   onClick={prepare}
                 >
                   {ready ? 'Review emails' : 'Set up sender'}

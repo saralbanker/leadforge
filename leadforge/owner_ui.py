@@ -183,7 +183,8 @@ def create_app(state, workspace, exclusions, token):
             require(not data.batch_permission or google_submission(info["smtp_host"]),
                     "This account uses the provider approval reference.")
             result = owner.prepare(store, count=len(data.ids), draft_ids=data.ids, output=dest,
-                                   provider_basis=data.basis, batch_permission=data.batch_permission)
+                                   provider_basis=data.basis.strip(), batch_permission=data.batch_permission,
+                                   require_basis=google_submission(info["smtp_host"]))
             pending = (result, dest)
             last_error = ""
             return result
@@ -210,11 +211,13 @@ def create_app(state, workspace, exclusions, token):
             require(data.digest == result["reviewed_sha256"], "The selection changed. Review the batch again.")
             require(data.batch_permission == result["batch_permission"], "Confirm the reviewed batch scope.")
             revision = result["revision"]
+            info = owner._settings(store)
             owner.authorize(store, dest.read_bytes(), reviewed_sha256=data.digest, expected_revision=revision,
                             decision="Owner confirmed exact messages in local window", history_review=data.history,
                             provider_basis=result["provider_basis"], resume_owner=True,
                             permission_note=("Owner confirmed permission for these selected messages in the local window"
-                                             if data.batch_permission else ""))
+                                             if data.batch_permission else ""),
+                            require_basis=google_submission(info["smtp_host"]))
             pending = None
             last_error = ""
             worker = Thread(target=submit, args=(data.digest,), daemon=True)

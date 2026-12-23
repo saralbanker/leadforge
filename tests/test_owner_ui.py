@@ -54,6 +54,16 @@ def test_owner_window_preview_is_not_authorization(window, tmp_path, monkeypatch
     assert OperationalStore(tmp_path / "private/owner.db").status()["stopped"]
 
 
+def test_owner_window_basis_is_optional_for_non_gmail(window):
+    response = window.post("/api/owner/setup", json=dict(sender=ACCOUNT, host="smtp.provider.example",
+                                                       password=SECRET.decode(), port=465))
+    assert response.status_code == 200
+    preview = window.post("/api/owner/preview", json={"ids": ["07"], "basis": ""})
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["provider_basis"] == ""
+    assert len(preview.json()["messages"]) == 1
+
+
 def test_stop_invalidates_old_batch_without_pause_resume_step(window, tmp_path, campaign, local_smtp):  # noqa: F811
     import socket
     import time

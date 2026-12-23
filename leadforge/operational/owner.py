@@ -180,9 +180,13 @@ def _qualified(ws, row):
     return identified and published
 
 
-def _eligible(row, basis, settings, *, batch_permission=False):
+def _eligible(row, basis, settings, *, batch_permission=False, require_basis=True):
     if row["eligibility_status"] == "held_provider_policy":
-        return batch_permission or (bool(basis.strip()) and not google_submission(settings["smtp_host"]))
+        if batch_permission:
+            return True
+        if google_submission(settings["smtp_host"]):
+            return False
+        return bool(basis.strip()) if require_basis else True
     return row["eligibility_status"] in ("eligible_permission", "eligible_self_test") and bool(
         row["eligibility_evidence"].strip())
 
@@ -221,7 +225,7 @@ def _scope(selected, provider_basis, batch_permission):
     return encode(scope)
 
 
-def prepare(store, *, count, output, provider_basis, draft_ids=None, batch_permission=False):
+def prepare(store, *, count, output, provider_basis, draft_ids=None, batch_permission=False, require_basis=True):
     """Choose oldest eligible first touches and freeze the exact drafts as one campaign."""
     settings = _settings(store)
     status = scheduler.status(store)
@@ -238,7 +242,7 @@ def prepare(store, *, count, output, provider_basis, draft_ids=None, batch_permi
     for row in candidates(settings["workspace"], store):
         if draft_ids is not None and row["id"] not in draft_ids:
             continue
-        if _eligible(row, provider_basis, settings, batch_permission=batch_permission):
+        if _eligible(row, provider_basis, settings, batch_permission=batch_permission, require_basis=require_basis):
             selected.append(_copy(row))
         if len(selected) == count:
             break
@@ -256,7 +260,8 @@ def prepare(store, *, count, output, provider_basis, draft_ids=None, batch_permi
     raw = scheduler.prepare(store, draft_db=settings["workspace"], draft_ids=[item["draft_ref"] for item in selected],
                             campaign=campaign, launch=campaign, daily_cap=count, reply_to=settings["sender"])
     batch = decode(raw)
-    require([_check_draft(settings, item, provider_basis, batch_permission) for item in batch["messages"]] == selected,
+    require([_check_draft(settings, item, provider_basis, batch_permission, require_basis=require_basis)
+             for item in batch["messages"]] == selected,
             "Draft changed during preparation")
     write_artifact(output, raw)
     return dict(smtp_host=settings["smtp_host"], launch=campaign, reviewed_sha256=digest(raw), revision=store.status()["revision"],
@@ -264,14 +269,15 @@ def prepare(store, *, count, output, provider_basis, draft_ids=None, batch_permi
                 batch_permission=batch_permission)
 
 
-def _check_draft(settings, item, basis, batch_permission=False):
+def _check_draft(settings, item, basis, batch_permission=False, *, require_basis=True):
     with closing(connect(settings["workspace"], readonly=True)) as ws:
         row = ws.execute(_DRAFTS + " AND d.id=?", (item["draft_ref"],)).fetchone()
         qualified = row and _qualified(ws, row)
     identity = item["identity"]
     mail = parse_mail(b64decode(item["payload_b64"], validate=True))
     require(identity["sender"] == settings["visible_from"] and str(mail["Reply-To"]) == settings["sender"]
-            and row and qualified and _eligible(row, basis, settings, batch_permission=batch_permission)
+            and row and qualified and _eligible(row, basis, settings, batch_permission=batch_permission,
+                                                require_basis=require_basis)
             and row["business_id"] == identity["business"]
             and row["recipient_email"] == identity["recipient"] and row["subject"] == identity["subject"]
             and mail.get_content().replace("\r\n", "\n") == _wire_text(row["body"]),
@@ -285,20 +291,22 @@ def _wire_text(body):
 
 
 def authorize(store, raw, *, reviewed_sha256, expected_revision, decision, history_review, provider_basis,
-              resume_owner=False, permission_note=""):
+              resume_owner=False, permission_note="", require_basis=True):
     settings = _settings(store)
     require(isinstance(permission_note, str) and len(permission_note) <= 1024, "Invalid permission note")
     batch_permission = bool(permission_note.strip())
     require(history_review and history_review.strip(), "Explicit owner history review required")
     require(digest(raw) == reviewed_sha256, "Reviewed batch digest differs from supplied bytes")
     batch = decode(raw)
-    selected = [_check_draft(settings, item, provider_basis, batch_permission) for item in batch["messages"]]
+    selected = [_check_draft(settings, item, provider_basis, batch_permission, require_basis=require_basis)
+                for item in batch["messages"]]
     scope = digest(_scope(selected, provider_basis, batch_permission))
     require(all(item["identity"]["template_sha256"] == scope for item in batch["messages"]),
             "Reviewed copy or provider basis differs from preparation")
     return scheduler.authorize(store, raw, reviewed_sha256=reviewed_sha256, expected_revision=expected_revision,
                                decision=decision, resume_owner=resume_owner, owner_review=dict(
-                                   history=history_review, provider_basis=provider_basis, permission_note=permission_note))
+                                   history=history_review, provider_basis=provider_basis,
+                                   permission_note=permission_note, require_basis=require_basis))
 
 
 def validate_submission(store, provider, launch_id, approved, reviewed_sha256):
@@ -317,7 +325,8 @@ def validate_submission(store, provider, launch_id, approved, reviewed_sha256):
     item = next((item for item in batch["messages"] if item["identity"]["id"] == approved.id), None)
     require(item and Message(**item["identity"]) == approved, "Message outside owner approval")
     review = grant["owner_review"]
-    _check_draft(settings, item, review["provider_basis"], bool(review.get("permission_note", "").strip()))
+    _check_draft(settings, item, review["provider_basis"], bool(review.get("permission_note", "").strip()),
+                 require_basis=bool(review.get("require_basis", True)))
     return settings["sender"]
 
 
