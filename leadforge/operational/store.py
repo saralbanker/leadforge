@@ -13,6 +13,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .database import connect, initialize, publish_new, require_schema, schema_inputs, transaction
+from .deliverability import classify_failure, sender_state
 from .validation import HEX, MESSAGE_ID, PERMANENT, email, suppression_key
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -35,6 +36,10 @@ def canonical_json(obj):
 
 def owner_paused(control):
     return control["mode"] == "owner" and bool(control["stopped"] and control["launch_epoch"])
+
+
+def _require_authentication(db):
+    require(sender_state(db)[0] == "reviewed", "Review recipient authentication evidence before release.")
 
 
 def _now():
@@ -127,11 +132,17 @@ class OperationalStore:
             require_schema(conn)
             return dict(conn.execute("SELECT * FROM control WHERE id=1").fetchone())
 
+    @staticmethod
+    def _stop_auth_failure(db, now):
+        db.execute("""UPDATE control SET stopped=1, launch_epoch=launch_epoch+1,
+                      invalidated_through=MAX(invalidated_through,?) WHERE mode='owner'""", (now,))
+
     def set_stop(self, stopped: bool, *, decision: str):
         require(isinstance(stopped, bool) and decision.strip(), "Explicit STOP decision required")
         with self._write("STOP" if stopped else "RESUME", {"decision": decision}) as (db, ctl, now, _):
             require(stopped or ctl["mode"] in ("sandbox", "owner"), "Candidate is held inactive")
             if not stopped and ctl["mode"] == "owner":
+                _require_authentication(db)
                 require(not db.execute(
                     "SELECT 1 FROM attempts WHERE state IN ('reserved','armed','ambiguous','quarantined') LIMIT 1"
                 ).fetchone(), "Resolve outstanding delivery attempts before resuming")
@@ -374,6 +385,7 @@ class OperationalStore:
             policy = db.execute("SELECT * FROM campaigns WHERE id=?", (launch.campaign,)).fetchone()
             require(policy, "Unknown frozen campaign")
             if ctl["mode"] == "owner":
+                _require_authentication(db)
                 require(reviewed_batch is not None and isinstance(owner_review, dict)
                         and isinstance(owner_review.get("history"), str)
                         and 0 < len(owner_review["history"].strip()) <= 1024
@@ -441,9 +453,11 @@ class OperationalStore:
 
     def record_owner_dsn(self, *, event_id, message_id, recipient, received_at, action, status,
                          subject, diagnostic, remote_mta, evidence_ref):
-        details = dict(diagnostic=diagnostic, remote_mta=remote_mta, source=evidence_ref)
+        failure = classify_failure(status, diagnostic)
+        details = dict(diagnostic=diagnostic, remote_mta=remote_mta, source=evidence_ref, failure_class=failure)
         proof = canonical_json(details)
-        with self._write("OWNER_DSN", dict(details, event_id=event_id, message_id=message_id)) as (db, ctl, now, _):
+        event = dict(details, event_id=event_id, message_id=message_id)
+        with self._write("OWNER_DSN", event) as (db, ctl, now, _):
             require(ctl["mode"] == "owner", "Owner store required for campaign DSN")
             row = db.execute(
                 "SELECT business FROM messages JOIN acceptances ON messages.id=acceptances.message_id "
@@ -457,7 +471,13 @@ class OperationalStore:
                 (event_id, received_at, f"DSN_{action.upper()}", row["business"], recipient, message_id,
                  action, status, subject, proof),
             )
-            if inserted.rowcount and action == "failed" and status.startswith("5."):
+            if not inserted.rowcount:
+                event["duplicate"] = True
+                return
+            if failure == "authentication_rejection":
+                self._stop_auth_failure(db, now)
+            if action == "failed" and status.startswith("5.") and failure not in (
+                    "authentication_rejection", "rate_limit"):
                 self._suppress(db, "email", recipient, "HARD_BOUNCE_5XX", f"mailbox_events:{event_id}",
                                now, reason=diagnostic or status)
 
@@ -510,6 +530,7 @@ class OperationalStore:
             mailbox_format = "leadforge-imap-capture-v2"
         policy = db.execute("SELECT * FROM campaigns WHERE id=?", (campaign,)).fetchone()
         if ctl["mode"] == "owner":
+            _require_authentication(db)
             require(event[0] is not None and launch["step"] == 1 and launch["owner_review"],
                     "Owner dispatch requires a reviewed first-touch batch")
         else:
@@ -701,6 +722,13 @@ class OperationalStore:
     @staticmethod
     def _suppress_rejection(db, attempt, diagnostic, now, revision):
         if diagnostic:
+            owner_mode = db.execute("SELECT mode FROM control").fetchone()[0] == "owner"
+            failure = classify_failure("", diagnostic) if owner_mode else None
+            if failure == "authentication_rejection":
+                OperationalStore._stop_auth_failure(db, now)
+                return
+            if failure == "rate_limit":
+                return
             recipient = db.execute("SELECT recipient FROM attempts WHERE id=?", (attempt,)).fetchone()[0]
             OperationalStore._suppress(db, "email", recipient, "HARD_BOUNCE_5XX",
                                        f"operational_events:{revision}", now, reason=diagnostic)

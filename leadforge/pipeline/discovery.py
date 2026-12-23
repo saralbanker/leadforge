@@ -443,13 +443,13 @@ def _extract_page_observations(html: str, url: str) -> Dict[str, Any]:
             "source_type": source_type,
             "source_url": url,
             "snippet": snip,
-            "evidence_ref": evidence_sha256(f"{url}|{snip}"),
+            "evidence_ref": evidence_sha256(f"{url}|{source_type}|{em}|{snip}"),
         })
 
     for link in soup.find_all("a", href=re.compile(r"^mailto:", re.IGNORECASE)):
-        m = re.search(r"mailto:([A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)", str(link.get("href", "")), re.IGNORECASE)
-        if m:
-            _add_email(m.group(1), "website_mailto")
+        target = str(link["href"])[7:].partition("?")[0]
+        if is_valid_recipient_email(target)[0]:
+            _add_email(target, "website_mailto")
 
     for m in _EMAIL_RE.findall(raw_text):
         _add_email(m, "website_body_text")
@@ -516,7 +516,6 @@ async def enrich_official_website(
 
     observations: List[Dict[str, Any]] = []
     emails: List[Dict[str, Any]] = []
-    seen_emails: set[str] = set()
     visited: set[str] = set()
     error: Optional[str] = None
 
@@ -540,9 +539,7 @@ async def enrich_official_website(
             obs = _extract_page_observations(resp.text, final_url)
             observations.append(obs)
             for em in obs["emails"]:
-                if em["email"] not in seen_emails:
-                    seen_emails.add(em["email"])
-                    emails.append(em)
+                emails.append(em)  # Preserve corroboration across pages and alternative contacts.
             if len(visited) == 1:
                 for sub in obs["subpages"][:max_subpages]:
                     if sub not in visited and sub not in queue:
@@ -553,15 +550,18 @@ async def enrich_official_website(
         if owns_client and client is not None:
             await client.aclose()
 
-    # Prefer corporate role/preferred over freemail, never fabricate
+    domain = normalize_domain(target)
+
     def _rank(e: Dict[str, Any]) -> tuple:
         cat = classify_email_category(e["email"])
         role = classify_role_category(e["email"])
         role_score = {"preferred": 3, "person": 2, "generic": 1, "other": 1, "unmonitored": -1}.get(role, 0)
         return (
+            int(e["email"].split("@")[-1] == domain),
             0 if cat["email_category"] == "corporate" else -1,
             1 if e["source_type"] == "website_mailto" else 0,
             role_score,
+            1 if "contact" in e["source_url"].lower() else 0,
         )
 
     emails.sort(key=_rank, reverse=True)
@@ -619,9 +619,8 @@ def qualify_and_stage_prospect(
     norm_name = raw.get("normalized_name") or normalize_business_name_key(name)
     web_domain = normalize_domain(str(raw.get("website_domain") or raw.get("website_url") or ""))
     canon_phone = canonical_phone(str(raw.get("phone") or ""))
-    email_val = normalize_email(
-        (enrichment or {}).get("best_email") or raw.get("contact_email") or ""
-    )
+    candidate = (enrichment or {}).get("best_email") or raw.get("contact_email") or ""
+    email_val = normalize_email(candidate) if is_valid_recipient_email(candidate)[0] else ""
 
     biz_id = str(raw.get("business_id") or "")
     if not biz_id:

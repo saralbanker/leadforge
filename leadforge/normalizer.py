@@ -260,6 +260,10 @@ def is_valid_recipient_email(email: Optional[str]) -> tuple[bool, Optional[str]]
     pattern = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}$"
     if not re.match(pattern, email):
         return False, f"Email '{email}' does not match standard RFC email format"
+    local, domain = email.split("@")
+    if (len(email) > 254 or len(local) > 64 or local.startswith(".") or local.endswith(".") or ".." in local
+            or any(len(label) > 63 or label.startswith("-") or label.endswith("-") for label in domain.split("."))):
+        return False, "Invalid mailbox or domain labels"
     return True, None
 
 

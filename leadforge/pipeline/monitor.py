@@ -30,6 +30,7 @@ from typing import Any, Dict, Optional, Sequence
 from uuid import uuid4
 
 from leadforge.operational import owner, reconcile
+from leadforge.operational.deliverability import classify_failure
 from leadforge.operational.database import connect
 from leadforge.operational.provider import load_env_secret
 from leadforge.operational.store import Denied, IST, OperationalStore
@@ -106,6 +107,8 @@ def record_campaign_dsn(store: OperationalStore, mail: EmailMessage, *, evidence
     settings = owner._settings(store)
     with closing(connect(store.path, readonly=True)) as db:
         accepted = reconcile._accepted_index(db, settings["sender"])
+        if settings["login"] != settings["sender"]:
+            accepted.update(reconcile._accepted_index(db, settings["login"]))
     try:
         event_id = message_id(mail)
         mid, identity, action, status, diagnostic, remote = reconcile._dsn_effect(
@@ -119,7 +122,8 @@ def record_campaign_dsn(store: OperationalStore, mail: EmailMessage, *, evidence
                            received_at=received.astimezone(timezone.utc).isoformat(), action=action,
                            status=status, subject=str(mail.get("Subject", "")), diagnostic=diagnostic,
                            remote_mta=remote, evidence_ref=evidence_ref)
-    return dict(category=f"DSN_{action.upper()}", original_message_id=mid, status=status)
+    return dict(category=f"DSN_{action.upper()}", original_message_id=mid, status=status,
+                failure_class=classify_failure(status, diagnostic))
 
 
 def _known_targets(ws: WorkspaceStore) -> Dict[str, Any]:
@@ -206,7 +210,8 @@ def process_raw_message(
     # 1. Check diagnostic reply correlation first
     matched_diag = None
     for dmid, drow in targets["diag_by_mid"].items():
-        if dmid and (dmid == in_reply_to or dmid in references):
+        if (dmid and sender == drow["recipient_email"].lower()
+                and (dmid == in_reply_to or f"<{dmid}>" in references.split())):
             matched_diag = drow
             break
     if matched_diag is not None and not is_dsn:
@@ -431,22 +436,35 @@ def send_authorized_diagnostic(
     env_key: str = "GMAIL_APP_PASSWORD",
     host: str = "smtp.gmail.com",
     port: int = 465,
+    owner_db: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Send ONE explicitly authorized non-solicitation diagnostic email and record its Message-ID."""
     ensure_monitor_tables(ws)
     if not authorization_ref or not authorization_ref.strip():
         raise ValueError("Explicit founder authorization reference required for diagnostic transmission")
+    from leadforge.normalizer import is_valid_recipient_email
+
+    if os.getenv("LEADFORGE_STRICT_OFFLINE") == "1" or host != "smtp.gmail.com" or port != 465:
+        raise ValueError("Diagnostic requires the live Gmail TLS endpoint")
+    if not all(is_valid_recipient_email(addr)[0] for addr in (sender_from, to_email, reply_to)):
+        raise ValueError("Expected a single valid test mailbox")
+    with closing(connect(ws.path, readonly=True)) as db:
+        if db.execute("SELECT 1 FROM prospects WHERE lower(contact_email)=?", (to_email.lower(),)).fetchone():
+            raise ValueError("Use a consenting test mailbox outside the business queue")
+    state = owner_db or Path(os.getenv("LEADFORGE_OWNER_DIR", "~/.local/share/leadforge/owner")).expanduser() / "owner.db"
+    if state.exists() or owner_db is not None:
+        with closing(connect(state, readonly=True)) as db:
+            if db.execute("""SELECT 1 FROM permanent_suppressions WHERE (kind='email' AND value=?)
+                             OR (kind='domain' AND value=?) UNION ALL SELECT 1 FROM attempts WHERE recipient=?""",
+                          (to_email.lower(), to_email.lower().split("@")[1], to_email.lower())).fetchone():
+                raise ValueError("Test mailbox conflicts with suppression or transmission history")
     secret = load_env_secret(env_file, env_key).decode("ascii")
     mid = f"diag-{uuid4().hex}@orviontech.xyz"
-    subject = f"[LeadForge Diagnostic] Transport & alias check ({mid.split('@')[0]})"
+    subject = f"LeadForge email test ({mid[5:13]})"
     body = (
-        "This is a single authorized technical diagnostic message from LeadForge (OrvionTech).\n"
-        "It is NOT a business solicitation.\n\n"
-        f"Message-ID: <{mid}>\n"
-        f"From: {sender_from}\n"
-        f"Reply-To: {reply_to}\n"
-        f"Authorization: {authorization_ref.strip()}\n\n"
-        "Please reply briefly so LeadForge's inbox monitor can verify Reply-To routing and correlation."
+        "Hello,\n\nThis is the email test you requested. Please reply with the folder where "
+        "you found this message, such as Inbox or Spam. Your reply will help verify forwarding.\n\n"
+        "Thank you,\nOrvionTech"
     )
     msg = EmailMessage(policy=policy.SMTP)
     msg["From"] = sender_from
@@ -459,12 +477,17 @@ def send_authorized_diagnostic(
 
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    with smtplib.SMTP_SSL(host, port, context=ctx, timeout=20) as smtp:
+    class DiagnosticSMTP(smtplib.SMTP_SSL):
+        def data(self, msg):
+            self.final_response = super().data(msg)
+            return self.final_response
+
+    with DiagnosticSMTP(host, port, context=ctx, timeout=20) as smtp:
         smtp.ehlo("leadforge.local")
         smtp.login(login, secret)
-        refused = smtp.send_message(msg, from_addr=sender_from, to_addrs=[to_email.strip()])
-        code = 250 if not refused else 0
-        resp_text = "queued_accepted" if not refused else f"refused:{list(refused.keys())}"
+        smtp.send_message(msg, from_addr=sender_from, to_addrs=[to_email.strip()])
+        code, reply = smtp.final_response
+        resp_text = reply.decode("utf-8", errors="replace")
 
     with sqlite3.connect(str(ws.path), timeout=5.0) as conn:
         conn.execute(
@@ -508,6 +531,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     diag_cmd = sub.add_parser("send-diagnostic", help="Send one founder-authorized diagnostic message")
     diag_cmd.add_argument("--to", required=True)
     diag_cmd.add_argument("--authorized-by", required=True)
+    diag_cmd.add_argument("--gmail-from", action="store_true", help="Use the login for this diagnostic only")
 
     args = parser.parse_args(argv)
     ws = WorkspaceStore(args.workspace_db)
@@ -530,6 +554,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ws,
             to_email=args.to,
             authorization_ref=args.authorized_by,
+            owner_db=args.owner_db,
+            sender_from=args.login if args.gmail_from else "hello@orviontech.xyz",
             env_file=Path(args.env_file),
             login=args.login,
         )

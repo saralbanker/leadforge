@@ -1003,3 +1003,24 @@
     font-size: 12px;
   }
 }
+
+.lf-readiness {
+  border: 1px solid #d8e1e9;
+  border-radius: 12px;
+  background: white;
+  color: #34465a;
+  font-size: 14px;
+  line-height: 1.5;
+  margin-bottom: 18px;
+  padding: 14px 18px;
+  overflow-wrap: anywhere;
+}
+.lf-readiness div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 22px;
+}
+.lf-readiness p { margin: 5px 0 0; }
+.lf-diagnostic { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.lf-readiness summary { cursor: pointer; color: var(--green); font-weight: 600; margin-top: 6px; }
+.lf-attempt .lf-refused { color: #9d381b; }

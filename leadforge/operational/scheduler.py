@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from . import store as persistence
 from .database import connect, require_schema
+from .deliverability import delivery_summary
 from .dispatch import _validated_wire_payload, dispatch
 from .store import IST, Campaign, Denied, Launch, Message, require
 from .synthetic import decode, digest, encode
@@ -46,7 +47,7 @@ def register_campaign(store, *, campaign_id, sender, frozen_list, template, dail
             "template_sha256": digest(template)}
 
 
-def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_date=None):
+def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_date=None, reply_to=None):
     """Read selected approved drafts as input and serialize a private review artifact."""
     require(1 <= len(draft_ids) <= daily_cap <= MAX_CAP and len(set(draft_ids)) == len(draft_ids),
             "Choose distinct approved draft IDs within the requested cap")
@@ -82,13 +83,13 @@ def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_dat
             mid = f"{uuid4().hex}@{sender.rsplit('@', 1)[1]}"
             mail = EmailMessage(policy=SMTP)
             mail["From"], mail["To"], mail["Subject"] = sender, draft["recipient_email"], draft["subject"]
-            mail["Reply-To"] = sender
+            mail["Reply-To"] = reply_to or sender
             mail["Message-ID"], mail["Date"] = f"<{mid}>", format_datetime(now)
             mail.set_content(draft["body"], cte="quoted-printable")
             payload = mail.as_bytes()
             identity = Message(mid, draft["business_id"], draft["recipient_email"], sender, policy["template_sha256"],
                                digest(payload), draft["subject"], digest(payload.split(b"\r\n\r\n", 1)[1]))
-            _validated_wire_payload(identity, payload, synthetic=False)
+            _validated_wire_payload(identity, payload, synthetic=False, reply_to=reply_to)
             messages.append(dict(identity=asdict(identity), payload_b64=b64encode(payload).decode(), draft_ref=draft_id))
     return encode(dict(format="leadforge-first-touch-batch-v1", campaign=campaign, launch=launch,
                        date=batch_date.isoformat(), daily_cap=daily_cap, messages=messages))
@@ -105,6 +106,10 @@ def authorize(store, raw, *, reviewed_sha256, expected_revision, decision, owner
     require(type(batch["daily_cap"]) is int and isinstance(batch["messages"], list)
             and 1 <= len(batch["messages"]) <= batch["daily_cap"] <= MAX_CAP
             and isinstance(decision, str) and 0 < len(decision.strip()) <= 1024, "Invalid batch cap or decision")
+    reply_to = None
+    if store.status()["mode"] == "owner":
+        from .owner import _settings
+        reply_to = _settings(store)["sender"]
     identities = []
     for item in batch["messages"]:
         require(isinstance(item, dict) and set(item) == {"identity", "payload_b64", "draft_ref"}
@@ -112,7 +117,7 @@ def authorize(store, raw, *, reviewed_sha256, expected_revision, decision, owner
                 "Reviewed draft reference and exact wire bytes required")
         identity = Message(**item["identity"])
         payload = b64decode(item["payload_b64"], validate=True)
-        _validated_wire_payload(identity, payload, synthetic=False)
+        _validated_wire_payload(identity, payload, synthetic=False, reply_to=reply_to)
         identities.append(identity)
     for field in ("id", "business", "recipient"):
         require(len({getattr(item, field) for item in identities}) == len(identities),
@@ -196,6 +201,15 @@ def _snapshot(store, connection=None):
                 else:
                     result["state"] = "blocked"
                 result["reason"] = reason
+        if control["mode"] == "owner":
+            delivery = delivery_summary(db)
+            result.update(delivery=delivery)
+            if result["paused"] and delivery["last_stop"]:
+                result["reason"] = delivery["last_stop"]
+            if delivery["authentication"] != "reviewed":
+                result.update(production_enabled=False, state="held")
+                if not result["paused"] or not delivery["last_stop"]:
+                    result["reason"] = "Sender authentication requires recipient evidence."
         return result, next_item
 
 

@@ -2,6 +2,7 @@
 from base64 import b64decode
 from datetime import datetime
 import sqlite3
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,28 @@ from test_operational_provider import ACCOUNT, SECRET, loopback, smtp_session  #
 BASIS = "Fixture provider permits the reviewed business contacts"
 
 
+def diagnostic():
+    return (f"To: test@receiver.example\r\nFrom: {ACCOUNT}\r\nReply-To: {ACCOUNT}\r\n"
+            f"Return-Path: <{ACCOUNT}>\r\nMessage-ID: <proof@sender.example>\r\n"
+            "Date: Mon, 21 Dec 2026 09:55:00 +0530\r\n"
+            "DKIM-Signature: v=1; d=sender.example; s=test; b=fixture\r\n"
+            f"Authentication-Results: mx.test; spf=pass smtp.mailfrom={ACCOUNT};\r\n"
+            " dkim=pass header.i=@sender.example; dmarc=pass header.from=sender.example\r\n\r\nTest").encode()
+
+
+def reviewed(store):
+    from leadforge.pipeline.monitor import ensure_monitor_tables
+    ws = WorkspaceStore(owner._settings(store)["workspace"])
+    ensure_monitor_tables(ws)
+    with sqlite3.connect(ws.path) as db:
+        db.execute("""INSERT OR IGNORE INTO diagnostic_messages
+            (id, message_id, recipient_email, sender_email, reply_to, subject, authorization_ref,
+             smtp_code, sent_at_utc, sent_folder_confirmed, reply_received_at_utc)
+            VALUES ('d','proof@sender.example','test@receiver.example',?,?,'test','fixture',250,'t',1,'t')""",
+            (ACCOUNT, ACCOUNT))
+    owner.review_authentication(store, diagnostic(), receiver="mx.test", decision="Fixture review")
+
+
 @pytest.fixture
 def campaign(tmp_path, monkeypatch):
     clock = [int(datetime(2026, 12, 21, 9, 59, tzinfo=persistence.IST).timestamp())]
@@ -34,6 +57,15 @@ def campaign(tmp_path, monkeypatch):
             db.execute("""INSERT INTO prospects(id,business_id,name,normalized_name,contact_email,review_status,
                           created_at_utc,updated_at_utc) VALUES (?,?,'Firm','firm',?,'APPROVED_FOR_DRAFT','','')""",
                        (key, key, email))
+            domain = email.split("@")[1]
+            stamp = "2026-12-21T04:00:00Z"
+            db.execute("""UPDATE prospects SET website_domain=?,website_url=?,enriched_at_utc=?,
+                       domain_mx_status='DOMAIN_MX_VALID', mx_records_json='["mx.example"]',
+                       mailbox_status='MAILBOX_DELIVERABILITY_UNKNOWN' WHERE id=?""",
+                       (domain, "https://" + domain, stamp, key))
+            db.execute("""INSERT INTO prospect_evidence VALUES (?,?,'email_provenance','official_website',
+                       ?,?,'sha256:fixture',?,?)""", (key, key, "https://" + domain + "/contact", email, stamp,
+                       json.dumps({"email": email, "source_type": "website_mailto"})))
             db.execute("INSERT INTO opportunities(id,business_id) VALUES (?,?)", (key, key))
             db.execute("""INSERT INTO email_drafts(id,opportunity_id,recipient_email,subject,body,status,
                           validation_valid,created_at_utc,updated_at_utc)
@@ -51,6 +83,7 @@ def campaign(tmp_path, monkeypatch):
                         "--exclusions-from", str(history.path)]) == 0
     assert history.status() == before and history.status()["stopped"]
     assert store.status()["stopped"]
+    reviewed(store)
     assert main(args + ["resume", "--decision", "fixture"]) == 0
     output = tmp_path / "review.json"
     config = tmp_path / "smtp.json"
@@ -227,7 +260,14 @@ def test_inbox_matches_dsn_to_owner_acceptance(campaign, local_smtp, part, actio
         (original["id"], enhanced)]
     assert rows(c.store.path, "SELECT state FROM attempts") == [("accepted",)]
     assert rows(c.store.path, "SELECT raw_reason FROM permanent_suppressions WHERE value=?", (target,)) == (
-        [("smtp; " + diagnostic,)] if enhanced.startswith("5.") else [])
+        [("smtp; " + diagnostic,)] if enhanced in ("5.7.1", "5.1.1") else [])
+    status = scheduler.status(c.store)
+    assert status["paused"] == (enhanced == "5.7.9")
+    assert status["delivery"]["permanent_bounces"] == int(action == "failed")
+    if enhanced == "5.7.9":
+        with pytest.raises(Denied, match="authentication"):
+            c.store.set_stop(False, decision="try resume")
+        assert status["delivery"]["authentication"] == "rejected"
 
 
 def test_gmail_does_not_release_provider_holds(campaign, tmp_path):
@@ -334,3 +374,112 @@ def test_owner_permission_only_covers_selected_drafts(campaign, tmp_path, local_
         assert db.execute("SELECT DISTINCT eligibility_status FROM prospects").fetchall() == [("held_provider_policy",)]
     with pytest.raises(Denied, match="Only 0 eligible"):
         owner.prepare(c.store, count=1, output=tmp_path / "later.json", provider_basis="")
+
+
+@pytest.mark.parametrize(("status", "diagnostic_text", "classification"), [
+    ("5.7.9", "Sender is unauthenticated. Yahoo requires DKIM", "authentication_rejection"),
+    ("5.7.1", "Mailbox delivery failure policy error", "policy_rejection"),
+    ("5.7.1", "Relay access denied", "routing_refusal"),
+    ("5.1.1", "User doesn't exist", "invalid_mailbox"),
+    ("4.7.1", "Try later", "temporary_deferral"),
+    ("4.7.1", "Rate limit reached", "rate_limit"),
+    ("5.0.0", "Unspecified", "unknown_failure"),
+])
+def test_recipient_diagnostics(status, diagnostic_text, classification):
+    from leadforge.operational.deliverability import classify_failure
+    assert classify_failure(status, diagnostic_text) == classification
+
+
+@pytest.mark.parametrize("change", [
+    "DELETE FROM prospect_evidence WHERE prospect_id='04'",
+    "UPDATE prospect_evidence SET observed_at_utc='2020-01-01T00:00:00Z' WHERE prospect_id='04'",
+    "UPDATE prospect_evidence SET source_url='https://other.example/contact' WHERE prospect_id='04'",
+    "UPDATE prospects SET name='Unrelated Corp' WHERE id='04'",
+    """UPDATE prospects SET mx_records_json='["."]' WHERE id='04'""",
+    "UPDATE prospects SET domain_mx_status='DOMAIN_NULL_MX' WHERE id='04'",
+    "UPDATE prospects SET mailbox_status='MAILBOX_CONFIRMED_BOUNCE' WHERE id='04'",
+])
+def test_new_contact_evidence_required_at_handoff(campaign, local_smtp, change):
+    c = campaign
+    prepare(c, 1)
+    approve(c)
+    with sqlite3.connect(c.workspace) as db:
+        db.execute(change)
+    servers = local_smtp()
+    assert "04" not in {r["id"] for r in owner.candidates(c.workspace, c.store)}
+    with pytest.raises(SystemExit):
+        main(c.run)
+    assert not servers
+
+
+def test_gmail_from_requires_verified_diagnostic_and_explicit_choice(campaign, tmp_path, monkeypatch, local_smtp):
+    import test_operational_provider
+
+    alias, login = ACCOUNT, "fixture@gmail.com"
+    target = tmp_path / "fallback.db"
+    owner.create(target, draft_db=campaign.workspace, sender=alias, login=login, daily_cap=20,
+                 exclusions_from=tmp_path / "history.db", smtp_host="smtp.gmail.com")
+    store = OperationalStore(target)
+    proof = diagnostic().replace(b"sender.example", b"gmail.com").replace(b"campaign@", b"fixture@")
+    proof = proof.replace(b"Reply-To: fixture@gmail.com", f"Reply-To: {alias}".encode())
+    with sqlite3.connect(campaign.workspace) as db:
+        db.execute("UPDATE diagnostic_messages SET sender_email=?,message_id='proof@gmail.com'", (login,))
+    review = dict(receiver="mx.test", decision="Receiver verified")
+    with pytest.raises(Denied, match="sender differs"):
+        owner.review_authentication(store, proof, **review)
+    for bad in (proof.replace(b"DKIM-Signature:", b"X-Google-DKIM-Signature:"),
+                proof.replace(b"dmarc=pass", b"dmarc=fail"), proof.replace(b"spf=pass", b"spf=none"),
+                proof.replace(b"proof@", b"unknown@")):
+        with pytest.raises(Denied):
+            owner.review_authentication(store, bad, use_gmail_from=True, **review)
+    assert scheduler.status(store)["delivery"]["authentication"] == "unverified"
+    owner.review_authentication(store, proof, use_gmail_from=True, **review)
+    assert store.status()["stopped"]
+    store.set_stop(False, decision="new review")
+    preview = owner.prepare(store, count=1, output=campaign.output, provider_basis="",
+                            draft_ids=["04"], batch_permission=True)
+    assert (preview["sender"], preview["reply_to"]) == (login, alias)
+    owner.authorize(store, campaign.output.read_bytes(), reviewed_sha256=preview["reviewed_sha256"],
+                    expected_revision=preview["revision"], history_review="fixture", permission_note="Opted in",
+                    provider_basis="", decision="One exact message")
+    cfg = decode(campaign.config.read_bytes())
+    cfg.update(hostname="smtp.gmail.com", login=login, auth="app_password")
+    campaign.config.write_bytes(encode(cfg))
+    monkeypatch.setattr(test_operational_provider, "ACCOUNT", login)
+    servers = local_smtp(hostname="smtp.gmail.com")
+    owner.run(store, campaign.config, reviewed_sha256=preview["reviewed_sha256"])
+    raw = servers[0].result(timeout=3)[1]
+    assert b"From: fixture@gmail.com\r\n" in raw and f"Reply-To: {alias}\r\n".encode() in raw
+
+
+def test_owner_smtp_auth_rejection_stops_remaining_batch(campaign, local_smtp):
+    c = campaign
+    prepare(c, 2)
+    approve(c)
+    servers = local_smtp(lambda wire: smtp_session(wire, final=b"550 5.7.26 Sender is unauthenticated\r\n"))
+    assert main(c.run) == 1
+    assert len(servers) == 1 and servers[0].result(timeout=3)[1]
+    status = scheduler.status(c.store)
+    assert status["paused"] and status["delivery"]["authentication"] == "rejected"
+    assert status["delivery"]["permanent_bounces"] == 0
+    assert not rows(c.store.path, "SELECT 1 FROM permanent_suppressions WHERE kind='email'")
+
+
+def test_diagnostic_rejects_exclusions_before_credentials(campaign, monkeypatch):
+    from leadforge.pipeline.monitor import send_authorized_diagnostic
+
+    monkeypatch.delenv("LEADFORGE_STRICT_OFFLINE", raising=False)
+    with pytest.raises(ValueError, match="suppression"):
+        send_authorized_diagnostic(WorkspaceStore(campaign.workspace), to_email="another@firm00.example",
+                                   authorization_ref="fixture", env_file=campaign.output, owner_db=campaign.store.path)
+
+
+def test_official_contacts_preserve_distinct_mailto_and_reject_malformed():
+    from leadforge.pipeline.discovery import _extract_page_observations
+    page = _extract_page_observations("""
+        <a href="mailto:first@firm.example">Write</a>
+        <a href="mailto:second@firm.example?subject=Hello">Other</a>
+        <a href="mailto:fake@firm.example_invalid">Bad</a>
+        <p>a..b@firm.example bad@-firm.example</p>""", "https://firm.example/contact")
+    assert [e["email"] for e in page["emails"]] == ["first@firm.example", "second@firm.example"]
+    assert len({e["evidence_ref"] for e in page["emails"]}) == 2

@@ -36,6 +36,12 @@ def main(argv=None):
     run.add_argument("--digest", required=True)
     run.add_argument("--provider-config", required=True)
     commands.add_parser("status")
+    auth = commands.add_parser("review-owner-auth", help="record a verified recipient export while stopped")
+    auth.add_argument("--recipient-eml", required=True)
+    auth.add_argument("--use-gmail-from", action="store_true",
+                      help="explicitly approve the visible Gmail login while retaining the registered Reply-To")
+    auth.add_argument("--receiver", required=True, help="trusted receiver authserv-id")
+    auth.add_argument("--decision", required=True, help="reference for verified receipt, route and reply")
     for command in ("stop", "resume"):
         commands.add_parser(command).add_argument("--decision", required=True)
     campaign = commands.add_parser("register-campaign")
@@ -115,6 +121,10 @@ def main(argv=None):
             result = owner.prepare(store, count=args.count, output=args.output, provider_basis=args.provider_basis)
         elif args.command == "run-batch":
             result = owner.run(store, args.provider_config, reviewed_sha256=args.digest)
+        elif args.command == "review-owner-auth":
+            result = owner.review_authentication(store, read_fixture(args.recipient_eml, deadline=deadline),
+                                                 receiver=args.receiver, decision=args.decision,
+                                                 use_gmail_from=args.use_gmail_from)
         elif args.command == "status":
             result = scheduler.status(store)
         elif args.command in {"stop", "resume"}:

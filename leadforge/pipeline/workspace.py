@@ -748,7 +748,13 @@ class WorkspaceStore:
                     conn.execute(
                         """INSERT OR IGNORE INTO prospect_evidence
                            (id, prospect_id, kind, source_provider, source_url, snippet, evidence_ref, observed_at_utc, metadata_json)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(id) DO UPDATE SET observed_at_utc=excluded.observed_at_utc
+                           WHERE excluded.kind='email_provenance'
+                             AND excluded.metadata_json=prospect_evidence.metadata_json
+                             AND excluded.source_url=prospect_evidence.source_url
+                             AND excluded.evidence_ref=prospect_evidence.evidence_ref
+                             AND excluded.observed_at_utc>prospect_evidence.observed_at_utc""",
                         (
                             eid,
                             pid,

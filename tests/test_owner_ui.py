@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from leadforge.owner_ui import create_app
 from leadforge.operational.store import OperationalStore
-from test_owner_outreach import BASIS, campaign, local_smtp  # noqa: F401
+from test_owner_outreach import BASIS, campaign, local_smtp, reviewed  # noqa: F401
 from test_operational_provider import ACCOUNT, SECRET, loopback  # noqa: F401
 from test_operational_phase2 import tls  # noqa: F401
 
@@ -16,6 +16,7 @@ def window(tmp_path, campaign):  # noqa: F811
     app = create_app(state, campaign.workspace, tmp_path / "history.db", "fixture")
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 34567)) as client:
         client.headers["x-leadforge-window"] = "fixture"
+        client.store = OperationalStore(state / "owner.db")
         yield client
 
 
@@ -30,6 +31,7 @@ def setup(window):
     response = window.post("/api/owner/setup", json=dict(sender=ACCOUNT, host="smtp.provider.example",
                                                        password=SECRET.decode(), port=465))
     assert response.status_code == 200 and SECRET not in response.content
+    reviewed(window.store)
     status = window.get("/api/owner/status")
     assert "password" not in status.text and status.json()["status"]["stopped"]
     assert len(status.json()["drafts"]) == 20
@@ -52,7 +54,7 @@ def test_owner_window_preview_is_not_authorization(window, tmp_path, monkeypatch
     assert OperationalStore(tmp_path / "private/owner.db").status()["stopped"]
 
 
-def test_explicit_pause_survives_owner_window_restart(window, tmp_path, campaign, local_smtp):
+def test_explicit_pause_survives_owner_window_restart(window, tmp_path, campaign, local_smtp):  # noqa: F811
     grant = setup(window)
     servers = local_smtp()
     assert window.post("/api/owner/stop").status_code == 200
@@ -122,6 +124,7 @@ def test_gmail_window_five_with_one_review(window, local_smtp, monkeypatch):  # 
     result = window.post("/api/owner/setup", json=dict(sender=ACCOUNT, host="smtp.gmail.com",
                                                       password=SECRET.decode(), port=465))
     assert result.status_code == 200
+    reviewed(window.store)
     drafts = window.get("/api/owner/status").json()["drafts"]
     assert len(drafts) == 20
     assert all(d["batch_permission"] and d["available"] and not d["needs_basis"] for d in drafts)

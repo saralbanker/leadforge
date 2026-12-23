@@ -104,8 +104,8 @@ export default function App() {
     if (tab === 'overview') overviewRefresh();
   }, [tab, refresh, overviewRefresh]);
   useEffect(() => {
-    if (!info?.running) return;
-    const timer = setInterval(refresh, 3000);
+    if (!localWindow) return;
+    const timer = setInterval(refresh, info?.running ? 3000 : 30000);
     return () => clearInterval(timer);
   }, [info?.running, refresh]);
   const [, label, Icon] = pages.find(([key]) => key === tab);
@@ -189,8 +189,8 @@ export default function App() {
           </div>
           <strong>{label}</strong>
           <button className="lf-account" onClick={() => setSetup(true)}>
-            <i className={senderReady ? 'lf-dot' : 'lf-dot amber'} />
-            {senderReady ? 'Sender configured' : 'Set up sender'}
+            <i className={senderReady && info.status?.delivery?.authentication === 'reviewed' ? 'lf-dot' : 'lf-dot amber'} />
+            {senderReady ? (info.status?.delivery?.authentication === 'reviewed' ? 'Sender reviewed' : 'Check sender') : 'Set up sender'}
           </button>
           <button
             className="lf-icon"

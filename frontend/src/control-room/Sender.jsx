@@ -81,7 +81,7 @@ export function SenderSetup({ info, refresh, close }) {
           <p>
             <b>{info.sender}</b>
             <br />
-            {info.host} · Login {info.login}
+            {info.host} · Login {info.login} · Reply-To {info.reply_to}
           </p>
           <p>Saved locally. The provider checks your credentials when a batch starts.</p>
           <button className="lf-btn" onClick={() => setEditing(true)}>
@@ -97,12 +97,12 @@ export function SenderSetup({ info, refresh, close }) {
             Use an account that permits your outreach. Confirm your selection once before sending.
           </p>
           <label>
-            From email
+            {info?.configured ? "Registered sender and Reply-To" : "From email"}
             <input
               type="email"
               required
               name="sender"
-              defaultValue={info?.sender}
+              defaultValue={info?.reply_to || info?.sender}
               readOnly={info?.configured}
               placeholder="you@company.com"
             />
@@ -255,7 +255,8 @@ function HistoryPage({ info, navigate }) {
             <span>
               {new Date(a.updated_at * 1000).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST
             </span>
-            <strong>{a.state}</strong>
+            <strong className={a.failure ? "lf-refused" : ""}>{a.failure ? a.failure.category.replaceAll('_', ' ') : a.state === 'accepted' ? 'Accepted · outcome unknown' : a.state}</strong>
+            {a.failure && <small className="lf-diagnostic">{a.failure.diagnostic}</small>}
           </div>
         ))}
       </section>
@@ -280,6 +281,8 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const status = info?.status;
+  const delivery = status?.delivery;
+  const authReady = delivery?.authentication === 'reviewed';
   const drafts = info?.drafts || [];
   const max = Math.max(0, (status?.daily_cap ?? 20) - (status?.daily_used || 0));
   const ready = info?.configured && info?.profile;
@@ -368,16 +371,16 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
           </p>
           {info?.configured && (
             <p role="status">
-              <strong>{status?.paused ? 'PAUSED' : 'Campaign sending available'}</strong>{' '}
+              <strong>{status?.paused ? 'PAUSED' : !authReady ? 'Authentication pending' : status.stopped ? 'Awaiting first approval' : 'Campaign open for review'}</strong>{' '}
               <button
                 className={status?.paused ? 'lf-btn' : 'lf-btn danger'}
-                disabled={busy || (status?.paused && (info.running || status.unresolved_attempts > 0))}
+                disabled={busy || (status?.paused && (!authReady || info.running || status.unresolved_attempts > 0))}
                 onClick={() => act(async () => {
                   await ownerRequest(status?.paused ? 'resume' : 'stop', {});
-                  if (status?.paused) reset();
+                  reset();
                 })}
               >
-                {status?.paused ? 'Resume sending' : 'Pause sending'}
+                {status?.paused ? 'Resume for review' : 'Pause sending'}
               </button>
             </p>
           )}
@@ -403,6 +406,28 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
         <div className="lf-alert" role="alert">
           {error}
         </div>
+      )}
+      {info?.configured && (
+        <section className="lf-readiness" aria-label="Delivery readiness">
+          {delivery ? <>
+            <div>
+              <b>Sender authentication {delivery.authentication}</b>
+              <span>{status.daily_used} / {status.daily_cap} used today</span>
+              <span>{status.eligible} eligible before batch review</span>
+              <span>{delivery.suppressed_addresses} addresses and {delivery.suppressed_domains} domains suppressed</span>
+              <span>{delivery.permanent_bounces} permanent bounces from {delivery.accepted} accepted</span>
+            </div>
+            {status.paused && <p>{status.reason}</p>}
+            {delivery.authentication_issue && <details>
+              <summary>View sender authentication rejection</summary>
+              <p>{delivery.authentication_issue}</p>
+            </details>}
+            {!authReady && <p>Check SPF, aligned DKIM and DMARC in a received test message. Record the result with <code>review-owner-auth</code>.</p>}
+            {status.unresolved_attempts > 0 && <p>Resolve {status.unresolved_attempts} outstanding attempts before resuming.</p>}
+            {status.paused && <p>Resume opens review only. Confirm permission and approve a fresh batch before sending.</p>}
+            {max === 0 && <p>Daily limit reached. Wait until the next sending day.</p>}
+          </> : <p>Reopen the local launcher to load current delivery checks.</p>}
+        </section>
       )}
       {active ? (
         <Progress info={info} navigate={navigate} reset={reset} />
@@ -590,7 +615,7 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
             <section className="lf-card lf-final lf-form">
               <h2>Final check</h2>
               <p>
-                From <b>{batch.sender}</b> using {batch.smtp_host}
+                From <b>{batch.sender}</b> using {batch.smtp_host} · Reply-To {batch.reply_to}
               </p>
               <details>
                 <summary>Show {total} recipients</summary>
@@ -697,7 +722,7 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
               {step === 2 && (
                 <button
                   className="lf-btn primary"
-                  disabled={busy || !checked || info.offline || info.closed || status?.paused}
+                  disabled={busy || !checked || !authReady || info.offline || info.closed || status?.paused || count > max}
                   onClick={send}
                 >
                   <Send size={16} />

@@ -15,7 +15,7 @@ The standard dashboard and development server can preview drafts but do not expo
 1. Choose **Set up sender**. Save your provider's SMTP hostname, port, sender, login email and password. This stores a private local profile, without testing credentials or sending a message. Check the host and account carefully. Those identities stay fixed. Reopen Sender account to update the password or port.
 2. The first **5** businesses are selected by default. Choose **5**, **10**, **15** or **20**, or tick individual businesses. Use the eye icon for a quick preview. After setup, the list excludes the historical contacts below. Record the provider approval reference if needed.
 3. Choose **Review emails**. Inspect the frozen messages with the arrows or numbered buttons. **Continue to send** opens the final check.
-4. Check for previous sends, replies and opt-outs. Add optional notes. Confirm the selected emails once, then choose **Send**. The confirmation resumes a stopped owner account for a fresh approved batch. Keep the launcher open. **Stop sending** invalidates the launch. **Send history** shows the latest attempts.
+4. Check for previous sends, replies and opt-outs. Add optional notes. Confirm the selected emails once, then choose **Send**. A manual or authentication pause requires explicit resume followed by fresh review. First setup also requires sender evidence. Keep the launcher open. **Stop sending** invalidates the launch. **Send history** shows the latest attempts.
 
 Use one launcher at a time. A page refresh during delivery reconnects to progress. Before delivery, refresh discards your current selection. If the process exits during a run, check send history before preparing another batch. The old sender and rehearsal timer remain isolated.
 
@@ -68,6 +68,21 @@ PROFILE
 ```
 
 The other supported port and TLS combination is 587 with `starttls`. For permission-based Gmail submission use `smtp.gmail.com` with `app_password` or `xoauth2` and the corresponding private credential. The CLI does not refresh tokens. A profile must match the host, sender and login used at setup.
+
+## Verify before release
+
+Keep business sending stopped. Use a single consenting diagnostic recipient outside the prospect list. Check the original in the receiving mailbox, including placement, the receiving server’s own Authentication-Results and Return-Path. Check the reply arrives through the registered reply address. Wait for inbox monitoring to record the matching reply and Sent copy. Do not use a Sent copy or forwarded reply as the recipient export.
+
+The following local import records the owner’s assessment. It checks the named receiver, a matching diagnostic and exact-domain DKIM plus SPF and DMARC passes. It accepts a direct message with a single Authentication-Results header. The owner must check that the file came from that receiver. The importer cannot establish a file’s origin or independently validate the DKIM signature. Use the receiver’s actual authserv-id.
+
+```bash
+owner_mail review-owner-auth --recipient-eml "$original" --receiver "$authserv_id" \
+  --decision "$review_reference"
+```
+
+Only with explicit owner approval to change the visible identity, add `--use-gmail-from` for a diagnostic sent with the registered Gmail login as From. The registered domain address stays Reply-To. This retains all attempts, caps and suppressions. Recording evidence leaves STOP in place. Neither sending a diagnostic nor reviewing it establishes prospect permission.
+
+A sender authentication rejection invalidates the launch. Keep the original suppressions. Never retry a failed batch. In the owner view, eligible counts exclude drafts awaiting permission or provider review. Contact qualification requires current official publication and domain MX evidence within 30 days. An MX record says nothing about whether a particular mailbox exists.
 
 ## Preview, approve and run
 

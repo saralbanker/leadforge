@@ -104,20 +104,27 @@ def create_app(state, workspace, exclusions, token):
                 held = row["eligibility_status"] == "held_provider_policy"
                 drafts.append(dict(id=row["id"], name=row["name"], email=row["recipient_email"],
                                    subject=row["subject"], body=row["body"],
+                                   eligible=bool(configured and owner._eligible(row, "", settings)),
                                    needs_basis=held and not gmail, batch_permission=held and gmail,
                                    available=not configured or owner._eligible(
                                        row, "review", settings, batch_permission=gmail)))
         attempts = []
+        snapshot = None
         if configured:
             with closing(connect(store.path, readonly=True)) as db:
-                attempts = [dict(row) for row in db.execute(
-                    "SELECT recipient,state,updated_at FROM attempts ORDER BY updated_at DESC LIMIT 100")]
+                db.execute("BEGIN")
+                snapshot = scheduler.status(store, connection=db)
+                snapshot["eligible"] = sum(d["eligible"] for d in drafts)
+                failures = snapshot["delivery"]["failures"]
+                attempts = [dict(row, failure=failures.get(row["message_id"])) for row in db.execute(
+                    "SELECT message_id,recipient,state,updated_at FROM attempts ORDER BY updated_at DESC LIMIT 100")]
         now = datetime.fromtimestamp(persistence._now(), persistence.IST)
         return dict(configured=configured, profile=profile.is_file(), running=running(), error=last_error,
                     port=profile_data().get("port"), closed=now.weekday() >= 5 or now.hour >= 17,
                     offline=os.getenv("LEADFORGE_STRICT_OFFLINE") == "1",
-                    sender=settings.get("sender"), host=settings.get("smtp_host"), login=settings.get("login"),
-                    drafts=drafts, status=scheduler.status(store) if configured else None, attempts=attempts)
+                    sender=settings.get("visible_from"), reply_to=settings.get("sender"),
+                    host=settings.get("smtp_host"), login=settings.get("login"),
+                    drafts=drafts, status=snapshot, attempts=attempts)
 
     @app.post("/api/owner/setup")
     def setup(data: Setup):

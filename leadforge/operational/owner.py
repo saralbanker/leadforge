@@ -4,6 +4,10 @@ from base64 import b64decode
 from contextlib import closing, nullcontext
 import csv
 import io
+import json
+import re
+from datetime import datetime
+from urllib.parse import urlsplit
 import os
 from pathlib import Path
 import time
@@ -71,12 +75,17 @@ def _settings(store):
         require(row, "Owner setup is missing")
         settings = decode(row[0].encode())
         require(settings["path"] == str(store.path), "Use the original owner database, not a snapshot")
+        review = db.execute("""SELECT json_extract(details,'$.sender') FROM operational_events
+                               WHERE kind='OWNER_AUTH_REVIEW' ORDER BY revision DESC LIMIT 1""").fetchone()
+        settings["visible_from"] = review[0] if review else settings["sender"]
+        require(settings["visible_from"] in (settings["sender"], settings["login"]), "Unexpected reviewed identity")
         return settings
 
 
 _DRAFTS = """
     SELECT d.id, p.name, o.business_id, d.recipient_email, d.subject, d.body, p.eligibility_status,
-           p.eligibility_evidence
+           p.eligibility_evidence, p.website_domain, p.website_url, p.domain_mx_status,
+           p.mx_records_json, p.mailbox_status, p.enriched_at_utc, p.id AS prospect_id
     FROM email_drafts d JOIN opportunities o ON o.id=d.opportunity_id
     JOIN prospects p ON p.business_id=o.business_id AND p.contact_email=d.recipient_email
     WHERE d.status='APPROVED' AND d.sent_at IS NULL AND d.validation_valid=1
@@ -85,6 +94,73 @@ _DRAFTS = """
       AND NOT EXISTS (SELECT 1 FROM email_drafts prev JOIN opportunities po ON po.id=prev.opportunity_id
           WHERE prev.sent_at IS NOT NULL AND (po.business_id=o.business_id OR prev.recipient_email=d.recipient_email))
 """
+
+
+def _qualified(ws, row):
+    """Require recent, independent site and routing evidence. Never infer mailbox existence."""
+    from leadforge.normalizer import is_valid_recipient_email, normalize_domain
+    from leadforge.enrichment.aggregator import (
+        DOMAIN_MX_VALID, MAILBOX_DELIVERABILITY_UNKNOWN, MAILBOX_FREEMAIL, validate_mailbox_candidate,
+    )
+
+    def recent(value):
+        try:
+            stamp = datetime.fromisoformat(value)
+            return stamp.tzinfo is not None and 0 <= persistence._now() - stamp.timestamp() <= 30 * 86400
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def official(url):
+        try:
+            parsed = urlsplit(url)
+            return (parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username
+                    and normalize_domain(parsed.hostname) == domain)
+        except ValueError:
+            return False
+
+    address = row["recipient_email"]
+    domain = row["website_domain"]
+    if (not is_valid_recipient_email(address)[0] or address != address.lower()
+            or not DOMAIN.fullmatch(domain) or not official(row["website_url"])
+            or row["domain_mx_status"] != DOMAIN_MX_VALID or not recent(row["enriched_at_utc"])
+            or row["mailbox_status"] not in (MAILBOX_DELIVERABILITY_UNKNOWN, MAILBOX_FREEMAIL)):
+        return False
+    mailbox = validate_mailbox_candidate(address)
+    if (not mailbox.syntax_valid or mailbox.role_category == "unmonitored"
+            or (not mailbox.is_freemail and address.split("@")[1] != domain)):
+        return False
+    try:
+        hosts = json.loads(row["mx_records_json"])
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(hosts, list) or not hosts or not all(
+            isinstance(h, str) and DOMAIN.fullmatch(h.lower().removesuffix(".")) for h in hosts):
+        return False
+
+    brand = re.sub("[^a-z0-9]", "", row["name"].lower().split()[0]) if row["name"].strip() else ""
+    identified = bool(len(brand) >= 3 and brand in domain.split(".")[0])
+    published = False
+    for evidence in ws.execute("""SELECT * FROM prospect_evidence WHERE prospect_id=?
+            AND source_provider='official_website' AND kind IN ('website_observation','email_provenance')""",
+            (row["prospect_id"],)):
+        if (not official(evidence["source_url"]) or not recent(evidence["observed_at_utc"])
+                or not evidence["evidence_ref"]):
+            continue
+        if evidence["kind"] == "website_observation":
+            if row["name"].strip() and row["name"].lower() in evidence["snippet"].lower():
+                identified = True
+            continue
+        try:
+            meta = json.loads(evidence["metadata_json"])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(meta, dict) and meta.get("email") == address and (
+                meta.get("source_type") == "website_mailto" or (
+                    meta.get("source_type") in ("website_body_text", "website_verified")
+                    and re.search(r"(?<![\w.%+@-])" + re.escape(address) + r"(?![\w.%+@-])",
+                                  evidence["snippet"].lower()))):
+            published = True
+    return identified and published
 
 
 def _eligible(row, basis, settings, *, batch_permission=False):
@@ -108,7 +184,7 @@ def candidates(workspace, store=None):
             db.execute("BEGIN")
         for row in ws.execute(_DRAFTS + " ORDER BY d.created_at_utc,d.id"):
             biz, addr = row["business_id"], row["recipient_email"]
-            if biz in businesses or addr in addresses:
+            if biz in businesses or addr in addresses or not _qualified(ws, row):
                 continue
             if db and db.execute("""SELECT 1 FROM prior_contacts WHERE business_id=? OR recipient=?
                           UNION ALL SELECT 1 FROM attempts WHERE business=? OR recipient=?
@@ -158,25 +234,27 @@ def prepare(store, *, count, output, provider_basis, draft_ids=None, batch_permi
     writer.writerows((item["business"], item["recipient"]) for item in selected)
     campaign = "owner-" + uuid4().hex
     scope = _scope(selected, provider_basis, batch_permission)
-    scheduler.register_campaign(store, campaign_id=campaign, sender=settings["sender"],
+    scheduler.register_campaign(store, campaign_id=campaign, sender=settings["visible_from"],
                                 frozen_list=frozen.getvalue().encode(), template=scope, daily_cap=count)
     raw = scheduler.prepare(store, draft_db=settings["workspace"], draft_ids=[item["draft_ref"] for item in selected],
-                            campaign=campaign, launch=campaign, daily_cap=count)
+                            campaign=campaign, launch=campaign, daily_cap=count, reply_to=settings["sender"])
     batch = decode(raw)
     require([_check_draft(settings, item, provider_basis, batch_permission) for item in batch["messages"]] == selected,
             "Draft changed during preparation")
     write_artifact(output, raw)
     return dict(smtp_host=settings["smtp_host"], launch=campaign, reviewed_sha256=digest(raw), revision=store.status()["revision"],
-                sender=settings["sender"], date=batch["date"], messages=selected, provider_basis=provider_basis,
+                sender=settings["visible_from"], reply_to=settings["sender"], date=batch["date"], messages=selected, provider_basis=provider_basis,
                 batch_permission=batch_permission)
 
 
 def _check_draft(settings, item, basis, batch_permission=False):
     with closing(connect(settings["workspace"], readonly=True)) as ws:
         row = ws.execute(_DRAFTS + " AND d.id=?", (item["draft_ref"],)).fetchone()
+        qualified = row and _qualified(ws, row)
     identity = item["identity"]
     mail = parse_mail(b64decode(item["payload_b64"], validate=True))
-    require(row and _eligible(row, basis, settings, batch_permission=batch_permission)
+    require(identity["sender"] == settings["visible_from"] and str(mail["Reply-To"]) == settings["sender"]
+            and row and qualified and _eligible(row, basis, settings, batch_permission=batch_permission)
             and row["business_id"] == identity["business"]
             and row["recipient_email"] == identity["recipient"] and row["subject"] == identity["subject"]
             and mail.get_content().replace("\r\n", "\n") == _wire_text(row["body"]),
@@ -209,6 +287,7 @@ def authorize(store, raw, *, reviewed_sha256, expected_revision, decision, histo
 def validate_submission(store, provider, launch_id, approved, reviewed_sha256):
     """Independently recheck the owner profile, reviewed identity and current workspace at handoff."""
     settings = _settings(store)
+    require(approved.sender == settings["visible_from"], "Sender changed since review")
     require(not provider.loopback and (provider.hostname, provider.account, provider.login_account)
             == (settings["smtp_host"], settings["sender"], settings["login"]), "Owner SMTP profile mismatch")
     with closing(connect(store.path, readonly=True)) as db:
@@ -222,6 +301,7 @@ def validate_submission(store, provider, launch_id, approved, reviewed_sha256):
     require(item and Message(**item["identity"]) == approved, "Message outside owner approval")
     review = grant["owner_review"]
     _check_draft(settings, item, review["provider_basis"], bool(review.get("permission_note", "").strip()))
+    return settings["sender"]
 
 
 def run(store, provider_config, *, reviewed_sha256):
@@ -247,3 +327,62 @@ def run(store, provider_config, *, reviewed_sha256):
                            owner_digest=reviewed_sha256)
         if outcome.state != "accepted":
             return dict(scheduler.status(store), outcome=outcome.state, evidence=outcome.evidence)
+
+
+def review_authentication(store, raw, *, receiver, decision, use_gmail_from=False):
+    """Record the owner's review of a trusted recipient export. Never send or resume."""
+    from email.utils import parsedate_to_datetime
+
+    from .synthetic import address_header, header, message_id
+
+    settings = _settings(store)
+    if use_gmail_from:
+        require(settings["smtp_host"] == "smtp.gmail.com" and settings["login"].endswith("@gmail.com"),
+                "Only the registered Gmail login can be selected")
+    sender = settings["login"] if use_gmail_from else settings["sender"]
+    domain = sender.split("@")[1]
+    mail = parse_mail(raw)
+    require(decision.strip() and DOMAIN.fullmatch(receiver), "Name the receiving authentication server and review")
+    require(address_header(mail, "From", synthetic=False) == sender
+            and address_header(mail, "Reply-To", synthetic=False) == settings["sender"], "Diagnostic sender differs")
+    timestamp = parsedate_to_datetime(str(header(mail, "Date")))
+    require(timestamp.tzinfo is not None, "Diagnostic date requires a timezone")
+    # Restrict the import to a direct diagnostic with one receiver verdict. A file
+    # cannot prove its origin. The owner must check the mailbox and trust boundary.
+    verdict = str(header(mail, "Authentication-Results")).lower().split(";")
+    require(verdict[0].strip() == receiver, "Wrong receiving authentication server")
+    clauses = [re.sub(r"\([^()]*\)", "", item).strip() for item in verdict[1:] if item.strip()]
+
+    def passed(method, field, value):
+        results = [s for s in clauses if re.match(method + r"\s*=", s)]
+        return (len(results) == 1 and re.match(method + r"=pass\s", results[0])
+                and re.search(r"\s" + field + "=" + value + r"(?:\s|$)", results[0]))
+
+    aligned = re.escape(domain)
+    envelope = str(header(mail, "Return-Path")).strip().lower()
+    require(re.fullmatch(r"<[^<>\s]+@[^<>\s]+>", envelope)
+            and passed("spf", r"smtp\.mailfrom", re.escape(envelope[1:-1]))
+            and passed("dkim", r"header\.(?:d|i)", r"(?:[^\s@]*@)?" + aligned)
+            and any(re.search(r"(?:^|;)\s*d=" + aligned + r"\s*(?:;|$)", str(sig).lower())
+                    for sig in mail.get_all("DKIM-Signature", []))
+            and passed("dmarc", r"header\.from", aligned),
+            "Require SPF pass and aligned DKIM and DMARC passes on a direct diagnostic")
+    mid = message_id(mail)
+    recipient = address_header(mail, "To", synthetic=False)
+    with closing(connect(settings["workspace"], readonly=True)) as ws:
+        require(ws.execute("""SELECT 1 FROM diagnostic_messages WHERE message_id=? AND sender_email=?
+                AND recipient_email=? AND reply_to=? AND smtp_code=250 AND sent_folder_confirmed=1
+                AND trim(reply_received_at_utc)<>'' AND trim(authorization_ref)<>''""",
+                (mid, sender, recipient, settings["sender"])).fetchone(),
+                "Match an authorized diagnostic, Sent confirmation and correlated reply")
+    details = dict(sender=sender, receiver=receiver, message_id=mid, sha256=digest(raw), decision=decision)
+    with store._write("OWNER_AUTH_REVIEW", details) as (db, ctl, now, _):
+        require(ctl["mode"] == "owner" and ctl["stopped"], "Pause before recording sender evidence")
+        last_failure = db.execute("""SELECT max(ts) FROM operational_events WHERE kind IN
+            ('OWNER_DSN','ATTEMPT_CANCELLED','TRANSMISSION_RESULT')""").fetchone()[0]
+        require(max(now - 7 * 86400, last_failure or 0) < timestamp.timestamp() <= now,
+                "Use a fresh recipient diagnostic after the last transmission or DSN")
+        require(not db.execute("""SELECT 1 FROM operational_events WHERE kind='OWNER_AUTH_REVIEW'
+            AND json_extract(details,'$.message_id')=?""", (details["message_id"],)).fetchone(),
+            "Diagnostic already recorded")
+    return details
