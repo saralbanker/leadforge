@@ -200,7 +200,7 @@ function Progress({ info, navigate, reset }) {
     <section className="lf-card lf-progress">
       <Mail size={34} />
       <h2>
-        {s.paused ? 'Campaign sending paused' : info.running
+        {info.running
           ? s.state === 'waiting'
             ? 'Waiting for the next send'
             : 'Sending emails'
@@ -369,21 +369,6 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
                   'Review the sender and schedule before releasing this batch.',
                 ][step]}
           </p>
-          {info?.configured && (
-            <p role="status">
-              <strong>{status?.paused ? 'PAUSED' : !authReady ? 'Authentication pending' : status.stopped ? 'Awaiting first approval' : 'Campaign open for review'}</strong>{' '}
-              <button
-                className={status?.paused ? 'lf-btn' : 'lf-btn danger'}
-                disabled={busy || (status?.paused && (!authReady || info.running || status.unresolved_attempts > 0))}
-                onClick={() => act(async () => {
-                  await ownerRequest(status?.paused ? 'resume' : 'stop', {});
-                  reset();
-                })}
-              >
-                {status?.paused ? 'Resume for review' : 'Pause sending'}
-              </button>
-            </p>
-          )}
         </div>
         {!active && (
           <ol className="lf-steps">
@@ -417,14 +402,12 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
               <span>{delivery.suppressed_addresses} addresses and {delivery.suppressed_domains} domains suppressed</span>
               <span>{delivery.permanent_bounces} permanent bounces from {delivery.accepted} accepted</span>
             </div>
-            {status.paused && <p>{status.reason}</p>}
             {delivery.authentication_issue && <details>
               <summary>View sender authentication rejection</summary>
               <p>{delivery.authentication_issue}</p>
             </details>}
             {!authReady && <p>Check SPF, aligned DKIM and DMARC in a received test message. Record the result with <code>review-owner-auth</code>.</p>}
-            {status.unresolved_attempts > 0 && <p>Resolve {status.unresolved_attempts} outstanding attempts before resuming.</p>}
-            {status.paused && <p>Resume opens review only. Confirm permission and approve a fresh batch before sending.</p>}
+            {status.unresolved_attempts > 0 && <p>Resolve {status.unresolved_attempts} outstanding attempts before sending.</p>}
             {max === 0 && <p>Daily limit reached. Wait until the next sending day.</p>}
           </> : <p>Reopen the local launcher to load current delivery checks.</p>}
         </section>
@@ -722,7 +705,7 @@ export default function Sender({ info, refresh, navigate, showSetup, historyPage
               {step === 2 && (
                 <button
                   className="lf-btn primary"
-                  disabled={busy || !checked || !authReady || info.offline || info.closed || status?.paused || count > max}
+                  disabled={busy || !checked || !authReady || info.offline || info.closed || count > max}
                   onClick={send}
                 >
                   <Send size={16} />

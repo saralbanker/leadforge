@@ -54,24 +54,38 @@ def test_owner_window_preview_is_not_authorization(window, tmp_path, monkeypatch
     assert OperationalStore(tmp_path / "private/owner.db").status()["stopped"]
 
 
-def test_explicit_pause_survives_owner_window_restart(window, tmp_path, campaign, local_smtp):  # noqa: F811
+def test_stop_invalidates_old_batch_without_pause_resume_step(window, tmp_path, campaign, local_smtp):  # noqa: F811
+    import socket
+    import time
+
     grant = setup(window)
     servers = local_smtp()
-    assert window.post("/api/owner/stop").status_code == 200
-    state = tmp_path / "private"
-    app = create_app(state, campaign.workspace, tmp_path / "history.db", "restarted")
-    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 34567),
-                    headers={"x-leadforge-window": "restarted"}) as restarted:
-        assert restarted.get("/api/owner/status").json()["status"]["paused"]
-        assert restarted.post("/api/owner/start", json=grant).json()["detail"] == "Campaign sending is paused."
-        preview = restarted.post("/api/owner/preview", json={"ids": ["07", "04"], "basis": BASIS}).json()
-        fresh = grant | {"digest": preview["reviewed_sha256"]}
-        assert restarted.post("/api/owner/start", json=fresh).status_code == 409
-        assert not servers
-        assert restarted.post("/api/owner/resume").status_code == 200
-        assert not restarted.get("/api/owner/status").json()["status"]["paused"]
-        assert restarted.post("/api/owner/start", json=fresh).status_code == 409
-        assert not servers
+    monkeypatch_getaddr = socket.getaddrinfo
+    socket.getaddrinfo = lambda *a, **kw: [(2, 1, 6, "", ("8.8.8.8", 0))]
+    try:
+        assert window.post("/api/owner/stop").status_code == 200
+        assert window.post("/api/owner/resume").status_code == 404
+        campaign.clock[0] += 1
+        state = tmp_path / "private"
+        app = create_app(state, campaign.workspace, tmp_path / "history.db", "restarted")
+        with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 34567),
+                        headers={"x-leadforge-window": "restarted"}) as restarted:
+            # Stale grant before stop is rejected
+            assert restarted.post("/api/owner/start", json=grant).status_code == 409
+            assert not servers
+            # A freshly reviewed batch can be sent immediately without a manual resume step
+            preview = restarted.post("/api/owner/preview", json={"ids": ["07", "04"], "basis": BASIS}).json()
+            fresh = grant | {"digest": preview["reviewed_sha256"]}
+            assert restarted.post("/api/owner/start", json=fresh).status_code == 200
+            for _ in range(100):
+                current = restarted.get("/api/owner/status").json()
+                if not current["running"]:
+                    break
+                time.sleep(.03)
+            assert current["status"]["state"] == "complete", current["error"]
+            assert len(servers) == 2 and all(f.result(timeout=2)[1] for f in servers)
+    finally:
+        socket.getaddrinfo = monkeypatch_getaddr
 
 
 def test_owner_window_run(window, monkeypatch, local_smtp):  # noqa: F811

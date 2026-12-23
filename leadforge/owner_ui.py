@@ -204,8 +204,6 @@ def create_app(state, workspace, exclusions, token):
         nonlocal pending, worker, last_error
         with lock:
             require(data.send_live and data.history.strip(), "Confirm the review before sending.")
-            if store.path.is_file():
-                require(not persistence.owner_paused(store.status()), "Campaign sending is paused.")
             require(os.getenv("LEADFORGE_STRICT_OFFLINE") != "1", "Offline mode blocks live email.")
             require(not running() and pending is not None, "Review the batch again.")
             result, dest = pending
@@ -231,17 +229,6 @@ def create_app(state, workspace, exclusions, token):
             store.set_stop(True, decision="Owner stopped outreach in local window")
             pending = None
             return {"stopped": True}
-
-    @app.post("/api/owner/resume")
-    def resume():
-        nonlocal pending
-        with lock:
-            require(store.path.is_file(), "No owner account configured.")
-            require(not running(), "Wait for the current delivery attempt to finish.")
-            require(persistence.owner_paused(store.status()), "Campaign sending is already available.")
-            store.set_stop(False, decision="Owner manually resumed campaign sending in local window")
-            pending = None
-            return {"stopped": False}
 
     app.mount("/", dashboard)
     return app

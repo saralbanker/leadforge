@@ -375,7 +375,6 @@ class OperationalStore:
             require(expected_revision is None or expected_revision == ctl["revision"], "Stale launch review")
             if resume_owner:
                 require(ctl["mode"] == "owner" and type(expected_revision) is int, "Owner review required")
-                require(not owner_paused(ctl), "Campaign sending is paused. Resume explicitly before approving a batch.")
                 if ctl["stopped"]:
                     db.execute("UPDATE control SET stopped=0 WHERE id=1")
                     details["owner_resumed"] = True
