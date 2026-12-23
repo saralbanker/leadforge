@@ -359,7 +359,12 @@ def review_authentication(store, raw, *, receiver, decision, use_gmail_from=Fals
                 and re.search(r"\s" + field + "=" + value + r"(?:\s|$)", results[0]))
 
     aligned = re.escape(domain)
-    envelope = str(header(mail, "Return-Path")).strip().lower()
+    # Gmail can retain both submission and receiving Return-Path trace fields.
+    # Accept a repeated identical value only, never choose between different senders.
+    paths = mail.get_all("Return-Path", [])
+    require(paths and all(not getattr(path, "defects", ()) for path in paths)
+            and len({str(path).strip() for path in paths}) == 1, "Missing or conflicting Return-Path")
+    envelope = str(paths[0]).strip().lower()
     require(re.fullmatch(r"<[^<>\s]+@[^<>\s]+>", envelope)
             and passed("spf", r"smtp\.mailfrom", re.escape(envelope[1:-1]))
             and passed("dkim", r"header\.(?:d|i)", r"(?:[^\s@]*@)?" + aligned)

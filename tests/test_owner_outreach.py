@@ -427,13 +427,15 @@ def test_gmail_from_requires_verified_diagnostic_and_explicit_choice(campaign, t
     review = dict(receiver="mx.test", decision="Receiver verified")
     with pytest.raises(Denied, match="sender differs"):
         owner.review_authentication(store, proof, **review)
-    for bad in (proof.replace(b"DKIM-Signature:", b"X-Google-DKIM-Signature:"),
+    trace = b"Return-Path: <fixture@gmail.com>\r\n"
+    for bad in (proof.replace(trace, b""), b"Return-Path: <other@gmail.com>\r\n" + proof,
+                proof.replace(b"DKIM-Signature:", b"X-Google-DKIM-Signature:"),
                 proof.replace(b"dmarc=pass", b"dmarc=fail"), proof.replace(b"spf=pass", b"spf=none"),
                 proof.replace(b"proof@", b"unknown@")):
         with pytest.raises(Denied):
             owner.review_authentication(store, bad, use_gmail_from=True, **review)
     assert scheduler.status(store)["delivery"]["authentication"] == "unverified"
-    owner.review_authentication(store, proof, use_gmail_from=True, **review)
+    owner.review_authentication(store, trace + proof, use_gmail_from=True, **review)
     assert store.status()["stopped"]
     store.set_stop(False, decision="new review")
     preview = owner.prepare(store, count=1, output=campaign.output, provider_basis="",
