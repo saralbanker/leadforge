@@ -100,9 +100,9 @@ export default function ProspectExport({ apiBase }) {
               <dt>New addresses available for export</dt><dd>{summary.new}</dd>
             </dl>
             {!available && (
-              <p>No addresses available for this selection. {summary.total
-                ? 'All eligible addresses have already been exported.'
-                : 'Gmail exports require documented contact permission.'}</p>
+              <p>{summary.total
+                ? 'No addresses available for this selection. All eligible addresses have already been exported.'
+                : 'No eligible addresses are available for export.'}</p>
             )}
           </>
         )}

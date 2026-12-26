@@ -134,8 +134,8 @@ class ProspectExports:
 
         for row in rows:
             email = _key(row["contact_email"])
-            if (row["eligibility_status"] != "eligible_permission" or not row["eligibility_evidence"].strip()
-                or row["review_status"] == "HELD" or row["exclusion_status"] != "clear"
+            if (row["eligibility_status"] in ("eligible_self_test", "excluded")
+                or row["review_status"] in ("HELD", "EXCLUDED") or row["exclusion_status"] != "clear"
                 or email in blocked or row["business_id"] in businesses
                 or not is_valid_recipient_email(email)[0]
                 or email.rsplit("@", 1)[1] in domains or _key(row["website_domain"]) in domains

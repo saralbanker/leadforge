@@ -26,8 +26,7 @@ def seed(directory):
     def prospect(index, email, **extra):
         row = ws.upsert_prospect({
             "business_id": f"biz-{index}", "name": f"Business {index}", "contact_email": email,
-            "email_category": "corporate", "eligibility_status": "eligible_permission",
-            "eligibility_evidence": "fixture opt-in", **extra,
+            "email_category": "corporate", **extra,
         })[0]
         return row["id"]
 
@@ -35,7 +34,6 @@ def seed(directory):
         prospect(index, f"sales{index}@business.test")
     prospect("ranked", " SALES0@BUSINESS.TEST ", name="=Électricité, S.A.",
              category="Industrial", review_status="APPROVED_FOR_DRAFT")
-    prospect("held", "held@business.test", eligibility_status="held_provider_policy")
     prospect("test", "test@business.test", eligibility_status="eligible_self_test")
     prospect("invalid", "bad email@business.test")
     prospect("bounced", "bounced@business.test", mailbox_status="MAILBOX_CONFIRMED_BOUNCE")
