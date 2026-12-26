@@ -5,6 +5,7 @@ import {
 import EmptyState from '../components/EmptyState';
 import ErrorState from '../components/ErrorState';
 import LoadingSpinner from '../components/LoadingSpinner';
+import ProspectExport from './ProspectExport';
 
 export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
   const [items, setItems] = useState([]);
@@ -204,7 +205,10 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.5rem' }}>
       <section className="panel">
-        <h2 className="panel-title"><Search size={16} /> Source & Reuse Prospects (Ahmedabad)</h2>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <h2 className="panel-title"><Search size={16} /> Source & Reuse Prospects (Ahmedabad)</h2>
+          <ProspectExport apiBase={apiBase} />
+        </div>
         <form onSubmit={handleDiscover} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'flex-end' }}>
           <div>
             <label className="form-label" htmlFor="disc-city">City</label>
