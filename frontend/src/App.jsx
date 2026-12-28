@@ -110,6 +110,7 @@ export default function App() {
   }, [info?.running, refresh]);
   const [, label, Icon] = pages.find(([key]) => key === tab);
   const senderReady = info?.configured && info?.profile;
+  const authReady = info?.status?.delivery?.authentication_ready;
   return (
     <div
       className="lf-app"
@@ -189,8 +190,8 @@ export default function App() {
           </div>
           <strong>{label}</strong>
           <button className="lf-account" onClick={() => setSetup(true)}>
-            <i className={senderReady && info.status?.delivery?.authentication === 'reviewed' ? 'lf-dot' : 'lf-dot amber'} />
-            {senderReady ? (info.status?.delivery?.authentication === 'reviewed' ? 'Sender reviewed' : 'Check sender') : 'Set up sender'}
+            <i className={senderReady && authReady ? 'lf-dot' : 'lf-dot amber'} />
+            {senderReady ? (authReady ? 'Sender configured' : 'Check sender') : 'Set up sender'}
           </button>
           <button
             className="lf-icon"

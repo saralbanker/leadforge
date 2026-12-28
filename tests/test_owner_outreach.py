@@ -44,14 +44,14 @@ def reviewed(store):
 
 
 @pytest.fixture
-def campaign(tmp_path, monkeypatch):
+def campaign(tmp_path, monkeypatch, request):
     clock = [int(datetime(2026, 12, 21, 9, 59, tzinfo=persistence.IST).timestamp())]
     monkeypatch.setattr(persistence, "_now", lambda: clock[0])
     monkeypatch.setattr(owner, "time", SimpleNamespace(sleep=lambda n: clock.__setitem__(0, clock[0] + n)))
     workspace = tmp_path / "workspace.db"
     WorkspaceStore(workspace).initialize()
     with sqlite3.connect(workspace) as db:
-        for i in range(24):
+        for i in range(getattr(request, "param", 24)):
             key = f"{i:02d}"
             email = f"user@firm{key}.example"
             db.execute("""INSERT INTO prospects(id,business_id,name,normalized_name,contact_email,review_status,

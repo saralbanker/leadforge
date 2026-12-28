@@ -43,6 +43,7 @@ from leadforge.pipeline.drafting import (
     validate_draft,
     validate_template,
 )
+from leadforge.pipeline.first_touch import FIRST_TOUCH_TEMPLATE_ID, render_first_touch
 from leadforge.pipeline.prospect_export import ExportUnavailable, ProspectExports
 from leadforge.pipeline.responses import apply_response_event
 from leadforge.pipeline.workspace import WorkspaceStore, is_secret_setting_key
@@ -764,10 +765,33 @@ def create_control_room_router(
         items = ws.list_templates()
         for t in items:
             t["validation"] = validate_template(t["subject_template"], t["body_template"])
-        return {"items": items, "allowed_placeholders": sorted(ALLOWED_PLACEHOLDERS)}
+        return {
+            "items": items,
+            "allowed_placeholders": sorted(ALLOWED_PLACEHOLDERS),
+            "outreach_template": {
+                "id": FIRST_TOUCH_TEMPLATE_ID,
+                "name": "First-touch outreach",
+                "body_template": render_first_touch("[First Name]"),
+            },
+        }
+
+    @router.get("/templates/first-touch/preview")
+    async def preview_first_touch(prospect_id: str = Query(min_length=1)) -> Dict[str, Any]:
+        ws = _ws()
+        prospect = ws.get_prospect(prospect_id)
+        if not prospect:
+            raise HTTPException(status_code=404, detail="Prospect not found")
+        recipient = prospect["contact_email"]
+        if not recipient:
+            raise HTTPException(status_code=409, detail="This prospect has no recipient email")
+        first_name = ws.get_contact_first_name(prospect["business_id"], recipient)
+        return {"body": render_first_touch(first_name)}
+
 
     @router.put("/templates/{template_id}")
     async def save_template(template_id: str, req: TemplateUpdateRequest) -> Dict[str, Any]:
+        if template_id.strip() == FIRST_TOUCH_TEMPLATE_ID:
+            raise HTTPException(status_code=409, detail="First-touch outreach is a built-in template")
         ws = _ws()
         check = validate_template(req.subject_template, req.body_template)
         if not check["valid"]:

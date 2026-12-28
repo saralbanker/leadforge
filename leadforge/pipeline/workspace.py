@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from leadforge.normalizer import canonical_phone, normalize_domain, normalize_email, normalize_phone
 from leadforge.outreach.cleaning import clean_company_name
+from leadforge.pipeline.first_touch import contact_first_name, has_contact_names
 
 SECRET_KEY_PATTERN = re.compile(
     r"(^smtp\.|password|passwd|secret|token|api[_-]?key|credential|oauth|bearer|private[_-]?key)",
@@ -557,6 +558,12 @@ class WorkspaceStore:
         return {"key": clean_key, "value": value, "description": desc, "updated_at_utc": now}
 
     # ── Templates ──────────────────────────────────────────────────────────────
+
+    def get_contact_first_name(self, business_id: str, email: str) -> str:
+        with self._connect(readonly=True) as conn:
+            if has_contact_names(conn):
+                return contact_first_name(conn, business_id, email)
+        return ""
 
     def list_templates(self) -> List[Dict[str, Any]]:
         with self._connect(readonly=True) as conn:

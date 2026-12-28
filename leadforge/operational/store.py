@@ -13,7 +13,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .database import connect, initialize, publish_new, require_schema, schema_inputs, transaction
-from .deliverability import classify_failure, sender_state
+from .deliverability import classify_failure, sender_ready, sender_state
 from .validation import HEX, MESSAGE_ID, PERMANENT, email, suppression_key
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -39,7 +39,7 @@ def owner_paused(control):
 
 
 def _require_authentication(db):
-    require(sender_state(db)[0] == "reviewed", "Review recipient authentication evidence before release.")
+    require(sender_ready(sender_state(db)[0]), "Review recipient authentication evidence before release.")
 
 
 def _now():
@@ -410,12 +410,16 @@ class OperationalStore:
     def _check_reviewed_batch(db, ctl, now, launch, policy, batch, expected_revision):
         local = datetime.fromtimestamp(now, IST)
         close = local.replace(hour=17, minute=0, second=0, microsecond=0).timestamp()
+        limit = min(ctl["daily_cap"], policy["t1_cap"])
+        if ctl["mode"] != "owner":
+            from .scheduler import MAX_CAP
+            limit = min(limit, MAX_CAP)
         require(type(expected_revision) is int and launch.step == 1 and local.weekday() < 5
                 and now < launch.expires_at <= close
                 and policy["start_minute"] == launch.start_minute == 600
                 and policy["end_minute"] == launch.end_minute == 1020 and policy["weekdays"] == 31
                 and 0 < launch.batch_cap == len(batch["messages"]) <= launch.daily_cap
-                <= min(30, ctl["daily_cap"], policy["t1_cap"])
+                <= limit
                 and min(ctl["pacing_seconds"], policy["pacing_seconds"]) >= 120,
                 "Reviewed launch exceeds the first-touch schedule or limits")
         scope = db.execute("SELECT template_sha256 FROM campaign_steps WHERE campaign=? AND step=1",
