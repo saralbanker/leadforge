@@ -13,12 +13,19 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
+from leadforge.pipeline.first_touch import contact_first_name, has_contact_names, render_first_touch
+
 from . import scheduler, store as persistence
-from .database import connect, initialize, publish_new, require_schema, schema_inputs, transaction
-from .provider import Provider, SPACEMAIL_QUOTAS, account_address, google_submission, spacemail_submission
+from .database import (
+    connect, initialize, migrate_owner_control, publish_new, require_schema, schema_inputs, transaction,
+)
+from .provider import Provider, SPACEMAIL_HOST, SPACEMAIL_QUOTAS, account_address, google_submission, spacemail_submission
 from .store import Message, OperationalStore, canonical_json, require
 from .synthetic import decode, digest, encode, parse_mail, write_artifact
 from .validation import DOMAIN
+
+
+MAX_DAILY_CAP = 2**53 - 1  # Largest integer the browser can represent exactly.
 
 
 def _import_exclusions(db, source):
@@ -63,8 +70,25 @@ def _import_exclusions(db, source):
                     preserved=preserved)
 
 
+def _validate_daily_cap(daily_cap):
+    require(type(daily_cap) is int and 1 <= daily_cap <= MAX_DAILY_CAP,
+            "Choose a positive whole number for the daily email limit")
+
+
+def set_daily_cap(store, daily_cap):
+    _validate_daily_cap(daily_cap)
+    _settings(store)
+    details = {"daily_cap": daily_cap}
+    with store._write("OWNER_DAILY_CAP_CHANGED", details) as (db, control, _, _):
+        migrate_owner_control(db)
+        details["previous_daily_cap"] = control["daily_cap"]
+        db.execute(
+            "UPDATE control SET daily_cap=?, launch_epoch=launch_epoch+(stopped=0) WHERE id=1", (daily_cap,),
+        )
+
+
 def create(path, *, draft_db, sender, login, daily_cap, exclusions_from, smtp_host):
-    require(1 <= daily_cap <= 20, "Choose an owner daily cap from 1 through 20")
+    _validate_daily_cap(daily_cap)
     require(DOMAIN.fullmatch(smtp_host) and smtp_host == smtp_host.lower(), "Canonical SMTP hostname required")
     settings = dict(smtp_host=smtp_host, sender=account_address(sender), login=account_address(login or sender),
                     workspace=str(Path(draft_db).resolve(strict=True)), path=str(Path(path).resolve()))
@@ -191,9 +215,9 @@ def _eligible(row, basis, settings, *, batch_permission=False, require_basis=Tru
         row["eligibility_evidence"].strip())
 
 
-def _copy(row):
+def _copy(row, body):
     return dict(draft_ref=row["id"], business=row["business_id"], recipient=row["recipient_email"],
-                subject=row["subject"], body=row["body"], eligibility=row["eligibility_status"])
+                subject=row["subject"], body=body, eligibility=row["eligibility_status"])
 
 
 def candidates(workspace, store=None):
@@ -203,6 +227,7 @@ def candidates(workspace, store=None):
             closing(connect(store.path, readonly=True)) if store else nullcontext()) as db:
         if db:
             db.execute("BEGIN")
+        named_contacts = has_contact_names(ws)
         for row in ws.execute(_DRAFTS + " ORDER BY d.created_at_utc,d.id"):
             biz, addr = row["business_id"], row["recipient_email"]
             if biz in businesses or addr in addresses or not _qualified(ws, row):
@@ -215,11 +240,12 @@ def candidates(workspace, store=None):
                 continue
             businesses.add(biz)
             addresses.add(addr)
-            yield row
+            first_name = contact_first_name(ws, biz, addr) if named_contacts else ""
+            yield dict(row, first_name=first_name)
 
 
-def _scope(selected, provider_basis, batch_permission):
-    scope = dict(copy=selected, provider_basis=provider_basis)
+def _scope(selected, provider_basis, batch_permission, source_hashes):
+    scope = dict(copy=selected, provider_basis=provider_basis, source_hashes=source_hashes)
     if batch_permission:
         scope["permission_scope"] = "selected_drafts_only"
     return encode(scope)
@@ -239,29 +265,33 @@ def prepare(store, *, count, output, provider_basis, draft_ids=None, batch_permi
     if draft_ids is not None:
         require(len(set(draft_ids)) == len(draft_ids) == count, "Choose distinct drafts")
     selected = []
+    source_hashes = {}
+    order = {draft_id: index for index, draft_id in enumerate(draft_ids or ())}
     for row in candidates(settings["workspace"], store):
-        if draft_ids is not None and row["id"] not in draft_ids:
+        if draft_ids is not None and row["id"] not in order:
             continue
         if _eligible(row, provider_basis, settings, batch_permission=batch_permission, require_basis=require_basis):
-            selected.append(_copy(row))
+            selected.append(_copy(row, render_first_touch(row["first_name"])))
+            source_hashes[row["id"]] = digest(row["body"].encode())
         if len(selected) == count:
             break
     if draft_ids is not None:
-        selected.sort(key=lambda item: draft_ids.index(item["draft_ref"]))
+        selected.sort(key=lambda item: order[item["draft_ref"]])
     require(len(selected) == count, f"Only {len(selected)} eligible unsent drafts for requested {count}; no batch created")
     frozen = io.StringIO()
     writer = csv.writer(frozen)
     writer.writerow(["business_id", "email"])
     writer.writerows((item["business"], item["recipient"]) for item in selected)
     campaign = "owner-" + uuid4().hex
-    scope = _scope(selected, provider_basis, batch_permission)
+    scope = _scope(selected, provider_basis, batch_permission, source_hashes)
     scheduler.register_campaign(store, campaign_id=campaign, sender=settings["visible_from"],
                                 frozen_list=frozen.getvalue().encode(), template=scope, daily_cap=count)
     raw = scheduler.prepare(store, draft_db=settings["workspace"], draft_ids=[item["draft_ref"] for item in selected],
-                            campaign=campaign, launch=campaign, daily_cap=count, reply_to=settings["sender"])
+                            campaign=campaign, launch=campaign, daily_cap=count, reply_to=settings["sender"],
+                            owner_bodies={item["draft_ref"]: item["body"] for item in selected})
     batch = decode(raw)
     require([_check_draft(settings, item, provider_basis, batch_permission, require_basis=require_basis)
-             for item in batch["messages"]] == selected,
+             for item in batch["messages"]] == [(item, source_hashes[item["draft_ref"]]) for item in selected],
             "Draft changed during preparation")
     write_artifact(output, raw)
     return dict(smtp_host=settings["smtp_host"], launch=campaign, reviewed_sha256=digest(raw), revision=store.status()["revision"],
@@ -269,10 +299,16 @@ def prepare(store, *, count, output, provider_basis, draft_ids=None, batch_permi
                 batch_permission=batch_permission)
 
 
-def _check_draft(settings, item, basis, batch_permission=False, *, require_basis=True):
+def _check_draft(settings, item, basis, batch_permission=False, *, require_basis=True, templated=True):
     with closing(connect(settings["workspace"], readonly=True)) as ws:
         row = ws.execute(_DRAFTS + " AND d.id=?", (item["draft_ref"],)).fetchone()
         qualified = row and _qualified(ws, row)
+        first_name = ""
+        if qualified and templated and has_contact_names(ws):
+            first_name = contact_first_name(ws, row["business_id"], row["recipient_email"])
+    body = row["body"] if row else ""
+    if templated:
+        body = render_first_touch(first_name)
     identity = item["identity"]
     mail = parse_mail(b64decode(item["payload_b64"], validate=True))
     require(identity["sender"] == settings["visible_from"] and str(mail["Reply-To"]) == settings["sender"]
@@ -280,9 +316,9 @@ def _check_draft(settings, item, basis, batch_permission=False, *, require_basis
                                                 require_basis=require_basis)
             and row["business_id"] == identity["business"]
             and row["recipient_email"] == identity["recipient"] and row["subject"] == identity["subject"]
-            and mail.get_content().replace("\r\n", "\n") == _wire_text(row["body"]),
+            and mail.get_content().replace("\r\n", "\n") == _wire_text(body),
             "Draft, approval or prospect eligibility changed")
-    return _copy(row)
+    return _copy(row, body), digest(row["body"].encode())
 
 
 def _wire_text(body):
@@ -298,15 +334,20 @@ def authorize(store, raw, *, reviewed_sha256, expected_revision, decision, histo
     require(history_review and history_review.strip(), "Explicit owner history review required")
     require(digest(raw) == reviewed_sha256, "Reviewed batch digest differs from supplied bytes")
     batch = decode(raw)
-    selected = [_check_draft(settings, item, provider_basis, batch_permission, require_basis=require_basis)
-                for item in batch["messages"]]
-    scope = digest(_scope(selected, provider_basis, batch_permission))
+    selected = []
+    source_hashes = {}
+    for item in batch["messages"]:
+        copy, source_hash = _check_draft(settings, item, provider_basis, batch_permission, require_basis=require_basis)
+        selected.append(copy)
+        source_hashes[item["draft_ref"]] = source_hash
+    scope = digest(_scope(selected, provider_basis, batch_permission, source_hashes))
     require(all(item["identity"]["template_sha256"] == scope for item in batch["messages"]),
             "Reviewed copy or provider basis differs from preparation")
     return scheduler.authorize(store, raw, reviewed_sha256=reviewed_sha256, expected_revision=expected_revision,
                                decision=decision, resume_owner=resume_owner, owner_review=dict(
                                    history=history_review, provider_basis=provider_basis,
-                                   permission_note=permission_note, require_basis=require_basis))
+                                   permission_note=permission_note, require_basis=require_basis,
+                                   source_hashes=source_hashes))
 
 
 def validate_submission(store, provider, launch_id, approved, reviewed_sha256):
@@ -325,8 +366,13 @@ def validate_submission(store, provider, launch_id, approved, reviewed_sha256):
     item = next((item for item in batch["messages"] if item["identity"]["id"] == approved.id), None)
     require(item and Message(**item["identity"]) == approved, "Message outside owner approval")
     review = grant["owner_review"]
-    _check_draft(settings, item, review["provider_basis"], bool(review.get("permission_note", "").strip()),
-                 require_basis=bool(review.get("require_basis", True)))
+    source_hashes = review.get("source_hashes")
+    _, source_hash = _check_draft(
+        settings, item, review["provider_basis"], bool(review.get("permission_note", "").strip()),
+        require_basis=bool(review.get("require_basis", True)), templated=source_hashes is not None,
+    )
+    if source_hashes is not None:
+        require(source_hash == source_hashes.get(item["draft_ref"]), "Draft changed since review")
     return settings["sender"]
 
 
@@ -357,12 +403,17 @@ def _check_hourly_quota(store, smtp_host, *, now=None, trial=True):
     ts = persistence._now() if now is None else now
     with closing(connect(store.path, readonly=True)) as db:
         used = db.execute(
-            """SELECT COUNT(*) FROM (
-                   SELECT created_at AS t FROM reservations WHERE created_at >= ?
-                   UNION ALL
-                   SELECT accepted_at AS t FROM acceptances WHERE accepted_at >= ?
-               )""",
-            (ts - 3600, ts - 3600),
+            """WITH recent_reservations AS (
+                   SELECT a.message_id
+                   FROM reservations r JOIN attempts a ON a.id = r.attempt_id
+                   WHERE r.created_at >= :cutoff OR r.consumed_at >= :cutoff
+               )
+               SELECT (SELECT COUNT(*) FROM recent_reservations) +
+                      (SELECT COUNT(*) FROM acceptances s
+                       WHERE s.accepted_at >= :cutoff AND NOT EXISTS (
+                           SELECT 1 FROM recent_reservations r WHERE r.message_id = s.message_id
+                       ))""",
+            {"cutoff": ts - 3600},
         ).fetchone()[0]
     require(used < cap, f"Provider hourly quota reached ({used}/{cap} in trailing 60 min)")
 
@@ -391,6 +442,34 @@ def run(store, provider_config, *, reviewed_sha256):
                            owner_digest=reviewed_sha256)
         if outcome.state != "accepted":
             return dict(scheduler.status(store), outcome=outcome.state, evidence=outcome.evidence)
+
+
+def _spacemail_submission_trace(ws, diagnostic, mail, timestamp):
+    """Correlate an original recipient export with a submission predating Sent archiving."""
+    from email.utils import parsedate_to_datetime
+
+    response = diagnostic["smtp_response"]
+    queued = re.fullmatch(r"2\.0\.0 Ok: queued as ([A-Za-z0-9]{8,64})", response)
+    require(queued, "No Sent confirmation or recorded SpaceMail queue ID.")
+    # The same From address may have been used via another provider.
+    require(ws.execute("""
+        SELECT 1 FROM activity_log WHERE category='diagnostic_send' AND json_valid(details_json)
+          AND json_extract(details_json,'$.smtp_host')=? AND json_extract(details_json,'$.smtp_code')=250
+          AND json_extract(details_json,'$.message_id')=? AND json_extract(details_json,'$.smtp_response')=?
+          AND json_extract(details_json,'$.sender_email')=? AND json_extract(details_json,'$.to')=?
+    """, (SPACEMAIL_HOST, diagnostic["message_id"], response, diagnostic["sender_email"],
+          diagnostic["recipient_email"])).fetchone(), "No matching SpaceMail submission record.")
+    hops = [" ".join(str(h).split()) for h in mail.get_all("Received", [])]
+    provider = [hop for hop in hops if f" by {SPACEMAIL_HOST} " in hop]
+    require(len(provider) == 1 and provider[0] == hops[-1], "Expected one original SpaceMail submission.")
+    trace, _, date = provider[0].rpartition(";")
+    expected = (f" by {SPACEMAIL_HOST} (Postfix) with ESMTPSA id {queued[1]}"
+                f" for <{diagnostic['recipient_email']}>")
+    require(trace.startswith("from ") and trace.endswith(expected), "SpaceMail queue ID or recipient differs.")
+    received = parsedate_to_datetime(date.strip())
+    sent = datetime.fromisoformat(diagnostic["sent_at_utc"])
+    require(received.tzinfo and sent.tzinfo and abs((sent - received).total_seconds()) <= 120
+            and abs((sent - timestamp).total_seconds()) <= 120, "SpaceMail submission time differs.")
 
 
 def review_authentication(store, raw, *, receiver, decision, use_gmail_from=False):
@@ -439,12 +518,18 @@ def review_authentication(store, raw, *, receiver, decision, use_gmail_from=Fals
     mid = message_id(mail)
     recipient = address_header(mail, "To", synthetic=False)
     with closing(connect(settings["workspace"], readonly=True)) as ws:
-        require(ws.execute("""SELECT 1 FROM diagnostic_messages WHERE message_id=? AND sender_email=?
-                AND recipient_email=? AND reply_to=? AND smtp_code=250 AND sent_folder_confirmed=1
+        diagnostic = ws.execute("""SELECT * FROM diagnostic_messages WHERE message_id=? AND sender_email=?
+                AND recipient_email=? AND reply_to=? AND smtp_code=250
                 AND trim(reply_received_at_utc)<>'' AND trim(authorization_ref)<>''""",
-                (mid, sender, recipient, settings["sender"])).fetchone(),
-                "Match an authorized diagnostic, Sent confirmation and correlated reply")
-    details = dict(sender=sender, receiver=receiver, message_id=mid, sha256=digest(raw), decision=decision)
+                (mid, sender, recipient, settings["sender"])).fetchone()
+        require(diagnostic, "Match an authorized diagnostic and correlated reply")
+        evidence = "sent_folder"
+        if diagnostic["sent_folder_confirmed"] != 1:
+            require(settings["smtp_host"] == SPACEMAIL_HOST, "Match a confirmed Sent copy")
+            _spacemail_submission_trace(ws, diagnostic, mail, timestamp)
+            evidence = "spacemail_queue_trace"
+    details = dict(sender=sender, receiver=receiver, message_id=mid, sha256=digest(raw), decision=decision,
+                   submission_evidence=evidence)
     with store._write("OWNER_AUTH_REVIEW", details) as (db, ctl, now, _):
         require(ctl["mode"] == "owner" and ctl["stopped"], "Pause before recording sender evidence")
         last_failure = db.execute("""SELECT max(ts) FROM operational_events WHERE kind IN

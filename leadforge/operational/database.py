@@ -11,7 +11,8 @@ SCHEMA_DIR = Path(__file__).resolve().parents[1] / "migrations_v2"
 SCHEMA_NAMES = ("v2_001_lean_operational.sql", "v2_002_operational_authority.sql")
 APPLICATION_ID = 1279676240
 VERSION = 2
-OWNER_VERSION = 3
+LEGACY_OWNER_VERSION = 3
+OWNER_VERSION = 4
 BUSY_SECONDS = 1.0
 
 
@@ -34,7 +35,7 @@ def connect(path, *, readonly=False):
 def require_schema(conn):
     if (
         conn.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
-        or conn.execute("PRAGMA user_version").fetchone()[0] not in (VERSION, OWNER_VERSION)
+        or conn.execute("PRAGMA user_version").fetchone()[0] not in (VERSION, LEGACY_OWNER_VERSION, OWNER_VERSION)
     ):
         raise ValueError("Unsupported operational database schema")
 
@@ -80,11 +81,26 @@ def schema_inputs():
     return {name: (SCHEMA_DIR / name).read_bytes() for name in SCHEMA_NAMES}
 
 
+def create_owner_control(conn):
+    conn.execute(Path(__file__).with_name("owner_control.sql").read_text(encoding="utf-8"))
+    conn.execute(f"PRAGMA user_version = {OWNER_VERSION}")
+
+
+def migrate_owner_control(conn):
+    """Lift the old owner cap constraint while preserving the control row."""
+    if conn.execute("PRAGMA user_version").fetchone()[0] == LEGACY_OWNER_VERSION:
+        conn.execute("ALTER TABLE control RENAME TO legacy_owner_control")
+        create_owner_control(conn)
+        conn.execute("INSERT INTO control SELECT * FROM legacy_owner_control")
+        conn.execute("DROP TABLE legacy_owner_control")
+
+
 def initialize(conn, schemas, *, mode, invalidated_through, daily_cap=None, pacing_seconds=None):
     for name in SCHEMA_NAMES:
         conn.executescript(schemas[name].decode("utf-8"))
     if mode == "owner":
         conn.executescript(Path(__file__).with_name("owner_schema.sql").read_text(encoding="utf-8"))
+        create_owner_control(conn)
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute(
         """INSERT INTO control(id, mode, stopped, invalidated_through, daily_cap, pacing_seconds)

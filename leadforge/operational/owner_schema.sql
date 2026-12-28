@@ -3,23 +3,8 @@
 CREATE TEMP TABLE require_empty (rows INTEGER CHECK (rows = 0));
 INSERT INTO require_empty SELECT count(*) FROM control;
 DROP TABLE require_empty;
-PRAGMA user_version = 3;
 DROP TABLE control;
 DROP TABLE launch_authorizations;
-
-CREATE TABLE control (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    mode TEXT NOT NULL CHECK (mode = 'owner'),
-    stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)),
-    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    launch_epoch INTEGER NOT NULL DEFAULT 0 CHECK (launch_epoch >= 0),
-    invalidated_through INTEGER NOT NULL,
-    daily_cap INTEGER NOT NULL CHECK (daily_cap BETWEEN 1 AND 20),
-    pacing_seconds INTEGER NOT NULL CHECK (pacing_seconds >= 120),
-    last_armed_at INTEGER,
-    last_pacing_seconds INTEGER,
-    current_reconciliation TEXT CHECK (current_reconciliation IS NULL)
-) STRICT;
 
 CREATE TABLE launch_authorizations (
     id TEXT PRIMARY KEY,

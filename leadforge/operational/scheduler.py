@@ -32,7 +32,9 @@ def create_sandbox(path, *, daily_cap):
 
 
 def register_campaign(store, *, campaign_id, sender, frozen_list, template, daily_cap):
-    require(1 <= daily_cap <= MAX_CAP and template.strip(), "Campaign cap and reviewed template required")
+    control = store.status()
+    cap = control["daily_cap"] if control["mode"] == "owner" else MAX_CAP
+    require(1 <= daily_cap <= cap and template.strip(), "Campaign cap and reviewed template required")
     rows = csv.DictReader(io.StringIO(frozen_list.decode("utf-8-sig"), newline=""), strict=True)
     require(rows.fieldnames and len(set(rows.fieldnames)) == len(rows.fieldnames)
             and {"business_id", "email"} <= set(rows.fieldnames), "Frozen CSV requires business_id and email columns")
@@ -47,12 +49,16 @@ def register_campaign(store, *, campaign_id, sender, frozen_list, template, dail
             "template_sha256": digest(template)}
 
 
-def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_date=None, reply_to=None):
+def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_date=None, reply_to=None, owner_bodies=None):
     """Read selected approved drafts as input and serialize a private review artifact."""
-    require(1 <= len(draft_ids) <= daily_cap <= MAX_CAP and len(set(draft_ids)) == len(draft_ids),
+    require(1 <= len(draft_ids) <= daily_cap and len(set(draft_ids)) == len(draft_ids),
             "Choose distinct approved draft IDs within the requested cap")
     with closing(connect(store.path, readonly=True)) as db:
         require_schema(db)
+        control = db.execute("SELECT mode, daily_cap FROM control WHERE id=1").fetchone()
+        cap = control["daily_cap"] if control["mode"] == "owner" else MAX_CAP
+        require(daily_cap <= cap and (owner_bodies is None or control["mode"] == "owner"),
+                "Requested cap or copy exceeds the scheduler scope")
         policy = db.execute("""SELECT c.sender, c.daily_cap, s.template_sha256 FROM campaigns c
                                JOIN campaign_steps s ON s.campaign=c.id AND s.step=1 WHERE c.id=?""",
                             (campaign,)).fetchone()
@@ -85,7 +91,8 @@ def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_dat
             mail["From"], mail["To"], mail["Subject"] = sender, draft["recipient_email"], draft["subject"]
             mail["Reply-To"] = reply_to or sender
             mail["Message-ID"], mail["Date"] = f"<{mid}>", format_datetime(now)
-            mail.set_content(draft["body"], cte="quoted-printable")
+            body = owner_bodies[draft_id] if owner_bodies is not None else draft["body"]
+            mail.set_content(body, cte="quoted-printable")
             payload = mail.as_bytes()
             identity = Message(mid, draft["business_id"], draft["recipient_email"], sender, policy["template_sha256"],
                                digest(payload), draft["subject"], digest(payload.split(b"\r\n\r\n", 1)[1]))
@@ -103,11 +110,13 @@ def authorize(store, raw, *, reviewed_sha256, expected_revision, decision, owner
             and batch["format"] == "leadforge-first-touch-batch-v1", "Invalid first-touch batch")
     now = datetime.fromtimestamp(persistence._now(), IST)
     require(batch["date"] == now.date().isoformat(), "Reviewed batch must name today's IST date")
+    control = store.status()
+    cap = control["daily_cap"] if control["mode"] == "owner" else MAX_CAP
     require(type(batch["daily_cap"]) is int and isinstance(batch["messages"], list)
-            and 1 <= len(batch["messages"]) <= batch["daily_cap"] <= MAX_CAP
+            and 1 <= len(batch["messages"]) <= batch["daily_cap"] <= cap
             and isinstance(decision, str) and 0 < len(decision.strip()) <= 1024, "Invalid batch cap or decision")
     reply_to = None
-    if store.status()["mode"] == "owner":
+    if control["mode"] == "owner":
         from .owner import _settings
         reply_to = _settings(store)["sender"]
     identities = []
@@ -159,7 +168,7 @@ def _snapshot(store, connection=None):
                       production_enabled=control["mode"] == "owner" and not control["stopped"],
                       date_ist=local.date().isoformat(), window_ist=["10:00", "17:00"],
                       days=["Mon", "Tue", "Wed", "Thu", "Fri"], daily_cap=control["daily_cap"],
-                      daily_used=used, max_daily_cap=20 if control["mode"] == "owner" else MAX_CAP,
+                      daily_used=used, max_daily_cap=None if control["mode"] == "owner" else MAX_CAP,
                       pacing_seconds=control["pacing_seconds"],
                       reconciliation=dict(reconciliation) if reconciliation else None, quarantine=quarantine,
                       unresolved_attempts=unresolved, launch=None, batch=None, next_eligible_at=None)
@@ -206,7 +215,7 @@ def _snapshot(store, connection=None):
             result.update(delivery=delivery)
             if result["paused"] and delivery["last_stop"]:
                 result["reason"] = delivery["last_stop"]
-            if delivery["authentication"] != "reviewed":
+            if not delivery["authentication_ready"]:
                 result.update(production_enabled=False, state="held")
                 if not result["paused"] or not delivery["last_stop"]:
                     result["reason"] = "Sender authentication requires recipient evidence."

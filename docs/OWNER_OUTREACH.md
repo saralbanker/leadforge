@@ -10,20 +10,20 @@ bash "/mnt/data/projects/leadforge/leadforge/Open LeadForge.sh"
 
 Keep the terminal open. If the browser does not open automatically, copy the full private link from the terminal into a browser on this computer. Keep the link private because it grants owner access. Press Ctrl+C in the terminal to quit after the batch finishes.
 
-The standard dashboard and development server can preview drafts but do not expose the owner submission API.
+The standard dashboard and development server can preview drafts but do not expose the owner submission API. Open **Email Studio → First-touch outreach** to read the template or choose a prospect and preview the personalized greeting before reviewing a batch.
 
-1. Choose **Set up sender**. Save your provider's SMTP hostname, port, sender, login email and password. This stores a private local profile, without testing credentials or sending a message. Check the host and account carefully. Those identities stay fixed. Reopen Sender account to update the password or port.
-2. The first **5** businesses are selected by default. Choose **5**, **10**, **15** or **20**, or tick individual businesses. Use the eye icon for a quick preview. After setup, the list excludes the historical contacts below. Record the provider approval reference if needed.
-3. Choose **Review emails**. Inspect the frozen messages with the arrows or numbered buttons. **Continue to send** opens the final check.
-4. Check for previous sends, replies and opt-outs. Add optional notes. Confirm the selected emails once, then choose **Send**. A manual or authentication pause requires explicit resume followed by fresh review. First setup also requires sender evidence. Keep the launcher open. **Stop sending** invalidates the launch. **Send history** shows the latest attempts.
+1. If the launcher already shows your SpaceMail account and uses `SPACEMAIL_PASSWORD` in `.env`, keep the existing profile. Updating the password in the window replaces the file reference with a separate saved password. For a new account, choose **Set up sender**. Save your provider's SMTP hostname, port, sender, login email, password and daily email limit. This stores a private local profile, without testing credentials or sending a message. Check the host and account carefully. Those identities stay fixed. Reopen Sender account to update the password or port.
+2. In **Outreach**, use **Edit daily limit** in **Batch summary** to change the daily email limit. SpaceMail preselects unsent drafts up to the remaining limit. Other accounts start with up to **5**. Use **Select up to limit** or tick individual businesses. The eye icon previews the first-touch template, which uses a matching contact’s first name when available. After setup, the list excludes the historical contacts below. Record the provider approval reference if needed.
+3. Choose **Review emails**. Inspect the frozen messages with the arrows or numbered buttons. SpaceMail shows the final check on the same page. For other accounts, choose **Continue to send**.
+4. Check for previous sends, replies and opt-outs. Add optional notes. Confirm the selected emails once, then choose **Send**. After a pause, review a fresh batch. When the sender and SMTP login are the same Gmail address, Gmail authenticates at send time. Other senders require a recipient diagnostic review before release. An authentication rejection pauses sending and requires a fresh review. Keep the launcher open. **Stop sending** invalidates the launch. **Send history** shows the latest attempts.
 
 Use one launcher at a time. A page refresh during delivery reconnects to progress. Before delivery, refresh discards your current selection. If the process exits during a run, check send history before preparing another batch. The old sender and rehearsal timer remain isolated.
 
-The launcher uses the recovery workspace paths shown below. To use different files, set `LEADFORGE_WORKSPACE_DB`, `LEADFORGE_EXCLUSIONS_DB` and `LEADFORGE_OWNER_DIR` before starting it. The last directory defaults to `~/.local/share/leadforge/owner`. The separate CLI below shares that owner database. Skip its initialization if you already saved your sender in the browser.
+The launcher uses the recovery workspace paths shown below. To use different files, set `LEADFORGE_WORKSPACE_DB`, `LEADFORGE_EXCLUSIONS_DB` and `LEADFORGE_OWNER_DIR` before starting it. The last directory defaults to `~/.local/share/leadforge/spacemail`. The separate CLI below shares that owner database. Skip its initialization if you already saved your sender in the browser.
 
 ## Decide which contacts the provider allows
 
-[Gmail’s program policies](https://support.google.com/mail/answer/16734397) prohibit unsolicited commercial email. For Gmail, the owner window lets you confirm existing permission once for the exact selected emails during the final check. This is recorded only for that batch. It leaves prospect records and future batches unchanged. The CLI still expects individual evidence or self-test eligibility. For cold business outreach, use an SMTP account whose terms allow the specific campaign and audience. Record the applicable terms or approval in `--provider-basis`. The software records your assessment and cannot verify it. Leave the option out for permission-based sending. A published address alone does not document permission.
+[Gmail’s program policies](https://support.google.com/mail/answer/16734397) prohibit unsolicited commercial email. [SpaceMail’s acceptable use policy](https://www.spaceship.com/legal/hosting-aup/) requires confirmed opt-in for mailings. For SpaceMail and Gmail, the owner window lets you confirm existing permission once for the exact selected emails during the final check. This is recorded only for that batch. It leaves prospect records and future batches unchanged. The CLI still expects individual evidence or self-test eligibility. For cold business outreach, use an SMTP account whose terms allow the specific campaign and audience. Record the applicable terms or approval in `--provider-basis`. The software records your assessment and cannot verify it. Leave the option out for permission-based sending. A published address alone does not document permission.
 
 The owner workflow imports known exclusions and relies on your manual review of prior outreach, replies, opt-outs, bounces and unresolved history. It never polls your inbox. The existing database's STOP and open investigations, including CMP-34, stay unchanged. All historical frozen business/address pairs are excluded even if their send outcome is unknown. If historical coverage is unclear, exclude potentially affected contacts before authorizing. Use one owner database for all batches so prior attempts and daily usage remain available.
 
@@ -33,7 +33,7 @@ Run from the engine Git root. The paths below match the recovery workspace. Set 
 
 ```bash
 umask 077
-state="$HOME/.local/share/leadforge/owner"
+state="${LEADFORGE_OWNER_DIR:-$HOME/.local/share/leadforge/spacemail}"
 mkdir -p "$state"
 sender='sender@your-domain.example'
 login='account@your-domain.example'
@@ -72,6 +72,8 @@ The other supported port and TLS combination is 587 with `starttls`. For permiss
 ## Verify before release
 
 Keep business sending stopped. Use a single consenting diagnostic recipient outside the prospect list. Check the original in the receiving mailbox, including placement, the receiving server’s own Authentication-Results and Return-Path. Check the reply arrives through the registered reply address. Wait for inbox monitoring to record the matching reply and Sent copy. Do not use a Sent copy or forwarded reply as the recipient export.
+
+For SpaceMail, select **Verify SpaceMail sender** in Outreach or **Verify sender to send** at the final check. The window shows the latest SpaceMail diagnostic and whether the monitor has recorded its Sent copy and reply. For a SpaceMail diagnostic without a Sent copy, LeadForge can match the original authenticated submission trace to the exact queue ID, recipient and time in the local SMTP records. This still requires a monitored reply and all three receiver checks. The review records which evidence was used and leaves the Sent flag unchanged. Download the original `.eml` from the receiving inbox, enter the receiving server from its Authentication-Results header and confirm the source. LeadForge checks the file locally and records the review. Verification persists across days and restarts until an authentication rejection requires a new review. It invalidates the old preview. Review your selected recipients again and confirm before sending.
 
 The following local import records the owner’s assessment. It checks the named receiver, a matching diagnostic and exact-domain DKIM plus SPF and DMARC passes. It accepts a direct message with a single Authentication-Results header. The owner must check that the file came from that receiver. The importer cannot establish a file’s origin or independently validate the DKIM signature. Use the receiver’s actual authserv-id.
 

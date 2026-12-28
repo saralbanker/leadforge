@@ -409,6 +409,7 @@
   outline: none;
 }
 .lf-quick {
+  flex-wrap: wrap;
   padding: 0 23px 19px;
   gap: 7px;
   font-size: 13px;
@@ -670,6 +671,11 @@
 .lf-pages button[aria-current] {
   background: var(--green);
   color: white;
+}
+.lf-batch-review {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
 }
 .lf-final,
 .lf-history {

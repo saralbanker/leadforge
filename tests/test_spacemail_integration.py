@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from email.message import EmailMessage
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -16,7 +15,6 @@ from leadforge.control_room_api import create_control_room_router
 from leadforge.operational import owner, scheduler, store as persistence
 from leadforge.operational.provider import SPACEMAIL_HOST, Provider, provider_label, spacemail_submission
 from leadforge.operational.store import Denied, OperationalStore
-from leadforge.operational.synthetic import encode
 from leadforge.pipeline import monitor
 from leadforge.pipeline.workspace import WorkspaceStore
 
@@ -200,6 +198,13 @@ def test_spacemail_diagnostic_send_and_no_gmail_fallback(tmp_path, monkeypatch):
             captured["to_addrs"] = to_addrs
 
     monkeypatch.setattr(monitor.smtplib, "SMTP_SSL", FakeSMTP)
+    imap = MagicMock()
+    imap.list.return_value = ("OK", [b'(\\Sent) "/" "Sent"'])
+    imap.append.return_value = ("OK", [b"appended"])
+    fake_imap = MagicMock()
+    fake_imap.return_value.__enter__.return_value = imap
+    monkeypatch.setattr(monitor.imaplib, "IMAP4_SSL", fake_imap)
+    monkeypatch.delenv("LEADFORGE_STRICT_OFFLINE", raising=False)
     res = monitor.send_authorized_diagnostic(
         ws,
         to_email="markusmax360@gmail.com",
@@ -212,6 +217,9 @@ def test_spacemail_diagnostic_send_and_no_gmail_fallback(tmp_path, monkeypatch):
     assert res["smtp_port"] == 465
     assert res["tls_version"] == "TLSv1.3"
     assert res["smtp_code"] == 250
+    assert res["sent_folder_appended"] and res["sent_folder"] == "Sent"
+    assert fake_imap.call_args.args == (SPACEMAIL_HOST, 993)
+    assert res["message_id"].encode() in imap.append.call_args.args[-1]
     assert res["envelope_sender"] == "hello@orviontech.xyz"
     assert res["reply_to"] == "hello@orviontech.xyz"
     assert "Saral Banker | OrvionTech" in captured["from_header"]

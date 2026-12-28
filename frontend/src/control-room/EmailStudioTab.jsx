@@ -6,7 +6,10 @@ import ErrorState from '../components/ErrorState';
 export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }) {
   const [templates, setTemplates] = useState([]);
   const [placeholders, setPlaceholders] = useState([]);
-  const [selectedTemplateId, setSelectedTemplateId] = useState('orvion-website-t1');
+  const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [outreachTemplate, setOutreachTemplate] = useState(null);
+  const [outreachPreview, setOutreachPreview] = useState(null);
+  const showingOutreach = !!outreachTemplate && selectedTemplateId === outreachTemplate.id;
   const [tmplForm, setTmplForm] = useState({ name: '', subject_template: '', body_template: '', category: 'website_design', description: '' });
 
   const [prospects, setProspects] = useState([]);
@@ -29,19 +32,22 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
         fetch(`${apiBase}/control-room/drafts`),
         fetch(`${apiBase}/control-room/lm/status`),
       ]);
+      if (!tRes.ok) throw new Error('Could not load email templates.');
       const [tData, pData, dData, lData] = await Promise.all([tRes.json(), pRes.json(), dRes.json(), lRes.json()]);
       setTemplates(tData.items || []);
+      setOutreachTemplate(tData.outreach_template || null);
       setPlaceholders(tData.allowed_placeholders || []);
       setProspects((pData.items || []).filter((p) => p.contact_email && p.exclusion_status === 'clear'));
       setDrafts(dData.items || []);
       setLmStatus(lData);
-      const found = (tData.items || []).find((t) => t.id === selectedTemplateId) || (tData.items || [])[0];
+      const available = [tData.outreach_template, ...(tData.items || [])].filter(Boolean);
+      const found = available.find((t) => t.id === selectedTemplateId) || available[0];
       if (found) {
         setSelectedTemplateId(found.id);
         setTmplForm({
           name: found.name,
           category: found.category,
-          subject_template: found.subject_template,
+          subject_template: found.subject_template || '',
           body_template: found.body_template,
           description: found.description || '',
         });
@@ -61,6 +67,7 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
 
   const selectTemplate = (tid) => {
     setSelectedTemplateId(tid);
+    setOutreachPreview(null);
     const t = templates.find((item) => item.id === tid);
     if (t) {
       setTmplForm({
@@ -76,6 +83,23 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
   const selectDraft = (d) => {
     setActiveDraft(d);
     setEditForm({ recipient_email: d.recipient_email, subject: d.subject, body: d.body });
+  };
+
+  const handlePreviewOutreach = async () => {
+    setBusy(true);
+    setError('');
+    setOutreachPreview(null);
+    try {
+      const query = new URLSearchParams({ prospect_id: selectedProspectId });
+      const res = await fetch(`${apiBase}/control-room/templates/first-touch/preview?${query}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Could not preview the outreach email.');
+      setOutreachPreview({ prospectId: selectedProspectId, body: data.body });
+    } catch (err) {
+      setError(String(err.message || err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleSaveTemplate = async () => {
@@ -190,40 +214,58 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.25rem' }}>
         <section className="panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
-            <h2 className="panel-title" style={{ margin: 0, border: 'none', padding: 0 }}><Edit3 size={16} /> Editable Templates</h2>
-            <select className="form-input" value={selectedTemplateId} onChange={(e) => selectTemplate(e.target.value)} style={{ width: 200, padding: '0.4rem' }}>
+            <h2 className="panel-title" style={{ margin: 0, border: 'none', padding: 0 }}><Edit3 size={16} /> Email Templates</h2>
+            <select className="form-input" aria-label="Email template" value={selectedTemplateId} onChange={(e) => selectTemplate(e.target.value)} style={{ width: 200, padding: '0.4rem' }}>
+              {outreachTemplate && <option value={outreachTemplate.id}>{outreachTemplate.name}</option>}
               {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
             </select>
           </div>
-          <div className="form-group">
-            <label className="form-label" htmlFor="tmpl-subj">Subject Template</label>
-            <input id="tmpl-subj" className="form-input" value={tmplForm.subject_template} onChange={(e) => setTmplForm({ ...tmplForm, subject_template: e.target.value })} />
-          </div>
-          <div className="form-group">
-            <label className="form-label" htmlFor="tmpl-body">Body Template</label>
-            <textarea id="tmpl-body" className="form-input" rows={10} value={tmplForm.body_template} onChange={(e) => setTmplForm({ ...tmplForm, body_template: e.target.value })} style={{ fontFamily: 'var(--mono-font)', fontSize: '0.8rem' }} />
-          </div>
-          <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginBottom: '0.75rem' }}>
-            Allowed placeholders: {placeholders.map((p) => `{{${p}}}`).join(', ')}
-          </div>
-          <button className="btn-primary" disabled={busy} onClick={handleSaveTemplate} style={{ width: 'auto' }}>
-            <Save size={14} /> Save Template
-          </button>
+          {showingOutreach ? (
+            <div className="form-group">
+              <label className="form-label" htmlFor="outreach-tmpl-body">Body Template</label>
+              <textarea id="outreach-tmpl-body" className="form-input" rows={16} value={outreachTemplate.body_template} readOnly />
+              <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                Outreach uses this body with the subject from each approved draft. Recipients without a matching first name are greeted with “Hi,”.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="form-group">
+                <label className="form-label" htmlFor="tmpl-subj">Subject Template</label>
+                <input id="tmpl-subj" className="form-input" value={tmplForm.subject_template} onChange={(e) => setTmplForm({ ...tmplForm, subject_template: e.target.value })} />
+              </div>
+              <div className="form-group">
+                <label className="form-label" htmlFor="tmpl-body">Body Template</label>
+                <textarea id="tmpl-body" className="form-input" rows={10} value={tmplForm.body_template} onChange={(e) => setTmplForm({ ...tmplForm, body_template: e.target.value })} style={{ fontFamily: 'var(--mono-font)', fontSize: '0.8rem' }} />
+              </div>
+              <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginBottom: '0.75rem' }}>
+                Allowed placeholders: {placeholders.map((p) => `{{${p}}}`).join(', ')}
+              </div>
+              <button className="btn-primary" disabled={busy} onClick={handleSaveTemplate} style={{ width: 'auto' }}>
+                <Save size={14} /> Save Template
+              </button>
+            </>
+          )}
         </section>
 
         <section className="panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
-            <h2 className="panel-title" style={{ margin: 0, border: 'none', padding: 0 }}><Sparkles size={16} /> Recipient Preview & Generator</h2>
+            <h2 className="panel-title" style={{ margin: 0, border: 'none', padding: 0 }}><Sparkles size={16} /> {showingOutreach ? 'Recipient Preview' : 'Recipient Preview & Generator'}</h2>
             <button className="btn-secondary" onClick={loadAll}><RefreshCw size={13} /></button>
           </div>
-          <div style={{ fontSize: '0.78rem', marginBottom: '0.75rem', padding: '0.5rem 0.75rem', borderRadius: 6, background: 'rgba(11,15,25,0.5)', border: '1px solid var(--border-color)' }}>
-            <Cpu size={13} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            LM: <strong>{lmStatus?.connected ? (lmStatus.model_available ? `${lmStatus.model} ready` : 'connected, no model pulled') : 'offline'}</strong>
-            {lmStatus?.error ? <span style={{ color: '#f59e0b' }}> — {lmStatus.error}</span> : null}
-          </div>
+          {!showingOutreach && (
+            <div style={{ fontSize: '0.78rem', marginBottom: '0.75rem', padding: '0.5rem 0.75rem', borderRadius: 6, background: 'rgba(11,15,25,0.5)', border: '1px solid var(--border-color)' }}>
+              <Cpu size={13} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+              LM: <strong>{lmStatus?.connected ? (lmStatus.model_available ? `${lmStatus.model} ready` : 'connected, no model pulled') : 'offline'}</strong>
+              {lmStatus?.error ? <span style={{ color: '#f59e0b' }}> — {lmStatus.error}</span> : null}
+            </div>
+          )}
           <div className="form-group">
             <label className="form-label" htmlFor="draft-recipient">Real Recipient Prospect</label>
-            <select id="draft-recipient" className="form-input" value={selectedProspectId} onChange={(e) => setSelectedProspectId(e.target.value)}>
+            <select id="draft-recipient" className="form-input" value={selectedProspectId} onChange={(e) => {
+              setSelectedProspectId(e.target.value);
+              setOutreachPreview(null);
+            }}>
               <option value="">Select a prospect with email…</option>
               {prospects.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -232,17 +274,31 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
               ))}
             </select>
           </div>
-          <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
-            <button className="btn-primary" disabled={busy || !selectedProspectId} onClick={() => handleGenerate(true)} style={{ width: 'auto' }}>
-              <Sparkles size={14} /> Generate with Local LM
-            </button>
-            <button className="btn-secondary" disabled={busy || !selectedProspectId} onClick={() => handleGenerate(false)}>
-              Template Only (No LM)
-            </button>
-          </div>
+          {showingOutreach ? (
+            <>
+              <button className="btn-secondary" disabled={busy || !selectedProspectId} onClick={handlePreviewOutreach}>
+                Preview outreach email
+              </button>
+              {outreachPreview?.prospectId === selectedProspectId && (
+                <div className="form-group" style={{ marginTop: '0.75rem' }}>
+                  <label className="form-label" htmlFor="outreach-preview">Personalized body</label>
+                  <textarea id="outreach-preview" className="form-input" rows={12} value={outreachPreview.body} readOnly />
+                </div>
+              )}
+            </>
+          ) : (
+            <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
+              <button className="btn-primary" disabled={busy || !selectedProspectId} onClick={() => handleGenerate(true)} style={{ width: 'auto' }}>
+                <Sparkles size={14} /> Generate with Local LM
+              </button>
+              <button className="btn-secondary" disabled={busy || !selectedProspectId} onClick={() => handleGenerate(false)}>
+                Template Only (No LM)
+              </button>
+            </div>
+          )}
 
           {!activeDraft ? (
-            <EmptyState icon={Edit3} message="Generate a draft or select one below to edit, validate, and review." />
+            !showingOutreach && <EmptyState icon={Edit3} message="Generate a draft or select one below to edit, validate, and review." />
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
               <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>

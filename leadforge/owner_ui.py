@@ -1,5 +1,6 @@
 """Local owner window. Start explicitly with python -m leadforge.owner_ui."""
 
+from base64 import b64decode
 from contextlib import closing
 from datetime import datetime
 import os
@@ -15,14 +16,15 @@ import webbrowser
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, SecretStr, StrictBool
+from pydantic import BaseModel, Field, SecretStr, StrictBool, StrictInt
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .pipeline.first_touch import render_first_touch
 from .operational import owner, scheduler, store as persistence
 from .operational.database import connect
 from .operational.provider import google_submission, spacemail_submission
 from .operational.store import Denied, OperationalStore, require
-from .operational.synthetic import decode, encode, read_fixture, write_artifact
+from .operational.synthetic import MAX_PAYLOAD, decode, encode, message_id, parse_mail, read_fixture, write_artifact
 
 
 class Setup(BaseModel):
@@ -31,12 +33,23 @@ class Setup(BaseModel):
     host: str
     port: int
     password: SecretStr
+    daily_cap: StrictInt | None = Field(default=None, ge=1, le=owner.MAX_DAILY_CAP)
+
+
+class DailyLimit(BaseModel):
+    daily_cap: StrictInt = Field(ge=1, le=owner.MAX_DAILY_CAP)
 
 
 class Selection(BaseModel):
-    ids: list[str] = Field(min_length=1, max_length=20)
+    ids: list[str] = Field(min_length=1)
     basis: str = Field(default="", max_length=1024)
     batch_permission: StrictBool = False
+
+
+class SenderReview(BaseModel):
+    receiver: str = Field(min_length=1, max_length=253)
+    original: SecretStr = Field(min_length=1, max_length=4 * ((MAX_PAYLOAD + 2) // 3))
+    confirmed: StrictBool
 
 
 class Confirm(BaseModel):
@@ -46,9 +59,43 @@ class Confirm(BaseModel):
     batch_permission: StrictBool = False
 
 
-def create_app(state, workspace, exclusions, token):
+def _diagnostic(settings, mid=None):
+    """Only show evidence for the configured provider, even when From is shared."""
+    with closing(connect(settings["workspace"], readonly=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='diagnostic_messages'").fetchone():
+            return None
+        row = db.execute("""
+            SELECT d.subject, d.sent_at_utc, d.sent_folder_confirmed, trim(d.reply_received_at_utc) <> ''
+            FROM diagnostic_messages d
+            WHERE d.sender_email=? AND d.reply_to=? AND d.smtp_code=250 AND trim(d.authorization_ref)<>''
+              AND (? IS NULL OR d.message_id=?)
+              AND EXISTS (SELECT 1 FROM activity_log a WHERE a.category='diagnostic_send'
+                  AND json_valid(a.details_json) AND json_extract(a.details_json,'$.message_id')=d.message_id
+                  AND json_extract(a.details_json,'$.smtp_host')=?)
+            ORDER BY d.sent_at_utc DESC LIMIT 1
+        """, (settings["sender"], settings["sender"], mid, mid, settings["smtp_host"])).fetchone()
+    if row:
+        return dict(subject=row[0], sent_at=row[1], sent_confirmed=bool(row[2]), reply_received=bool(row[3]))
+
+
+def create_app(state, workspace, exclusions, token, *, gmail_state=None):
     from .control_room_server import app as dashboard
 
+    senders = {}
+    if gmail_state and gmail_state != state and (gmail_state / "smtp.json").is_file():
+        for key, directory in (("default", state), ("gmail", gmail_state)):
+            db = directory / "owner.db"
+            if db.is_file():
+                senders[key] = owner._settings(OperationalStore(db))["sender"]
+
+    app = _sender_app(state, workspace, exclusions, token, senders)
+    if "gmail" in senders:
+        app.mount("/senders/gmail", _sender_app(gmail_state, workspace, exclusions, token, senders))
+    app.mount("/", dashboard)
+    return app
+
+
+def _sender_app(state, workspace, exclusions, token, senders):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     store = OperationalStore(state / "owner.db")
@@ -60,7 +107,8 @@ def create_app(state, workspace, exclusions, token):
 
     @app.middleware("http")
     async def local_window(request: Request, call_next):
-        if request.url.path.startswith("/api/owner/"):
+        path = request.url.path.removeprefix(request.scope.get("root_path", ""))
+        if path.startswith("/api/owner/"):
             origin = request.headers.get("origin")
             key = request.headers.get("x-leadforge-window", "")
             if (request.client.host not in ("127.0.0.1", "::1")
@@ -97,17 +145,18 @@ def create_app(state, workspace, exclusions, token):
         settings = owner._settings(store) if configured else {}
         if configured:
             require(settings["workspace"] == str(workspace.resolve()), "Open the workspace used for sender setup.")
-        gmail = configured and google_submission(settings["smtp_host"])
+        confirm_permission = configured and (google_submission(settings["smtp_host"])
+                                             or spacemail_submission(settings["smtp_host"]))
         drafts = []
         if workspace.exists():
             for row in owner.candidates(workspace, store if configured else None):
                 held = row["eligibility_status"] == "held_provider_policy"
                 drafts.append(dict(id=row["id"], name=row["name"], email=row["recipient_email"],
-                                   subject=row["subject"], body=row["body"],
+                                   subject=row["subject"], body=render_first_touch(row["first_name"]),
                                    eligible=bool(configured and owner._eligible(row, "", settings)),
-                                   needs_basis=held and not gmail, batch_permission=held and gmail,
+                                   needs_basis=held and not confirm_permission, batch_permission=held and confirm_permission,
                                    available=not configured or owner._eligible(
-                                       row, "review", settings, batch_permission=gmail)))
+                                       row, "review", settings, batch_permission=confirm_permission)))
         attempts = []
         snapshot = None
         if configured:
@@ -118,13 +167,43 @@ def create_app(state, workspace, exclusions, token):
                 failures = snapshot["delivery"]["failures"]
                 attempts = [dict(row, failure=failures.get(row["message_id"])) for row in db.execute(
                     "SELECT message_id,recipient,state,updated_at FROM attempts ORDER BY updated_at DESC LIMIT 100")]
+        diagnostic = None
+        if (confirm_permission and workspace.is_file()
+                and not snapshot["delivery"]["authentication_ready"]):
+            diagnostic = _diagnostic(settings)
         now = datetime.fromtimestamp(persistence._now(), persistence.IST)
         return dict(configured=configured, profile=profile.is_file(), running=running(), error=last_error,
                     port=profile_data().get("port"), closed=now.weekday() >= 5 or now.hour >= 17,
                     offline=os.getenv("LEADFORGE_STRICT_OFFLINE") == "1",
                     sender=settings.get("visible_from"), reply_to=settings.get("sender"),
                     host=settings.get("smtp_host"), login=settings.get("login"),
-                    drafts=drafts, status=snapshot, attempts=attempts)
+                    drafts=drafts, status=snapshot, attempts=attempts, diagnostic=diagnostic, senders=senders)
+
+    @app.post("/api/owner/review-auth")
+    def review_auth(data: SenderReview):
+        nonlocal pending
+        with lock:
+            require(data.confirmed, "Confirm the original came from the receiving mailbox.")
+            require(not running() and store.path.is_file(), "Pause sending before reviewing the sender.")
+            settings = owner._settings(store)
+            require(settings["workspace"] == str(workspace.resolve()), "Open the workspace used for sender setup.")
+            spacemail = spacemail_submission(settings["smtp_host"])
+            require(spacemail or google_submission(settings["smtp_host"]), "Use a Gmail or SpaceMail owner profile.")
+            try:
+                raw = b64decode(data.original.get_secret_value(), validate=True)
+                require(0 < len(raw) <= MAX_PAYLOAD, "Use a diagnostic up to 256 KiB.")
+                evidence = _diagnostic(settings, message_id(parse_mail(raw)))
+                require(evidence, "Choose the original message from an authorized diagnostic for this sender.")
+                require(evidence["reply_received"], "Reply to the diagnostic and wait for the mailbox monitor.")
+                require(spacemail or evidence["sent_confirmed"], "Wait for the diagnostic to be confirmed in Sent.")
+                owner.review_authentication(store, raw, receiver=data.receiver.strip().lower(),
+                                            decision="Owner verified the recipient export in the local window")
+            except Denied:
+                raise
+            except (ValueError, TypeError, IndexError, OverflowError, RecursionError):
+                raise Denied("Choose an intact original .eml from the receiving mailbox.") from None
+            pending = None
+            return {"reviewed": True}
 
     @app.post("/api/owner/setup")
     def setup(data: Setup):
@@ -146,9 +225,10 @@ def create_app(state, workspace, exclusions, token):
             require(state.stat().st_uid == os.geteuid() and not state.stat().st_mode & 0o077,
                     "Use a private owner directory with permissions 0700.")
             if not store.path.exists():
+                require(data.daily_cap is not None, "Enter a daily email limit.")
                 require(exclusions.is_file(), "The historical exclusions database is missing.")
                 owner.create(store.path, draft_db=workspace, sender=sender, login=login, smtp_host=host,
-                             daily_cap=20, exclusions_from=exclusions)
+                             daily_cap=data.daily_cap, exclusions_from=exclusions)
             settings = owner._settings(store)
             require((sender, login, host) == (settings["sender"], settings["login"], settings["smtp_host"]),
                     "Use the account registered in this owner database.")
@@ -171,6 +251,17 @@ def create_app(state, workspace, exclusions, token):
                 old.unlink(missing_ok=True)
             return {"saved": True}
 
+    @app.post("/api/owner/daily-limit")
+    def daily_limit(data: DailyLimit):
+        nonlocal pending
+        with lock:
+            require(store.path.is_file() and not running(), "Set up the sender or stop the active batch first.")
+            settings = owner._settings(store)
+            require(settings["workspace"] == str(workspace.resolve()), "Open the workspace used for sender setup.")
+            owner.set_daily_cap(store, data.daily_cap)
+            pending = None
+            return {"daily_cap": data.daily_cap}
+
     @app.post("/api/owner/preview")
     def preview(data: Selection):
         nonlocal pending, last_error
@@ -180,11 +271,12 @@ def create_app(state, workspace, exclusions, token):
             info = owner._settings(store)
             require(info["workspace"] == str(workspace.resolve()), "The configured workspace changed.")
             dest = state / f"batch-{secrets.token_hex(12)}.json"
-            require(not data.batch_permission or google_submission(info["smtp_host"]),
+            confirm_permission = google_submission(info["smtp_host"]) or spacemail_submission(info["smtp_host"])
+            require(not data.batch_permission or confirm_permission,
                     "This account uses the provider approval reference.")
             result = owner.prepare(store, count=len(data.ids), draft_ids=data.ids, output=dest,
                                    provider_basis=data.basis.strip(), batch_permission=data.batch_permission,
-                                   require_basis=google_submission(info["smtp_host"]))
+                                   require_basis=confirm_permission)
             pending = (result, dest)
             last_error = ""
             return result
@@ -217,7 +309,7 @@ def create_app(state, workspace, exclusions, token):
                             provider_basis=result["provider_basis"], resume_owner=True,
                             permission_note=("Owner confirmed permission for these selected messages in the local window"
                                              if data.batch_permission else ""),
-                            require_basis=google_submission(info["smtp_host"]))
+                            require_basis=google_submission(info["smtp_host"]) or spacemail_submission(info["smtp_host"]))
             pending = None
             last_error = ""
             worker = Thread(target=submit, args=(data.digest,), daemon=True)
@@ -233,7 +325,6 @@ def create_app(state, workspace, exclusions, token):
             pending = None
             return {"stopped": True}
 
-    app.mount("/", dashboard)
     return app
 
 
@@ -246,7 +337,8 @@ def main():
     exclusions = Path(os.getenv("LEADFORGE_EXCLUSIONS_DB", root / "candidates/sqlite_phase1_0ef8e35/operational_candidate.db"))
     os.environ["LEADFORGE_OPERATIONAL_DB"] = str(state / "owner.db")
     key = secrets.token_urlsafe(32)
-    app = create_app(state, workspace, exclusions, key)
+    app = create_app(state, workspace, exclusions, key,
+                     gmail_state=Path.home() / ".local/share/leadforge/saralbanker1")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         url = f"http://127.0.0.1:{listener.getsockname()[1]}/#window={key}"

@@ -36,7 +36,19 @@ def sender_state(db):
         if data.get("failure_class") == "authentication_rejection" or (
                 "failure_class" not in data and classify_failure("", diagnostic) == "authentication_rejection"):
             return "rejected", diagnostic
+    row = db.execute("""SELECT details FROM operational_events
+                        WHERE revision=1 AND kind='OWNER_INITIALIZED'""").fetchone()
+    if row:
+        settings = json.loads(row["details"])
+        sender = settings["sender"]
+        if (settings["smtp_host"] == "smtp.gmail.com" and sender == settings["login"]
+                and sender.endswith("@gmail.com")):
+            return "smtp_login", ""
     return "unverified", ""
+
+
+def sender_ready(state):
+    return state in ("reviewed", "smtp_login")
 
 
 def delivery_summary(db):
@@ -53,7 +65,7 @@ def delivery_summary(db):
     suppressed = dict(db.execute("SELECT kind,count(DISTINCT value) FROM permanent_suppressions GROUP BY kind"))
     auth, reason = sender_state(db)
     stop = db.execute("SELECT details FROM operational_events WHERE kind='STOP' ORDER BY revision DESC LIMIT 1").fetchone()
-    return dict(authentication=auth, authentication_issue=reason,
+    return dict(authentication=auth, authentication_ready=sender_ready(auth), authentication_issue=reason,
                 last_stop=json.loads(stop[0])["decision"] if stop else "",
                 suppressed_addresses=suppressed.get("email", 0), suppressed_domains=suppressed.get("domain", 0),
                 permanent_bounces=sum(f["permanent"] for f in failures.values()), failures=failures,

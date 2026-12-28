@@ -16,11 +16,11 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
 
 from leadforge.config import BASE_DIR
 from leadforge.operational import scheduler
@@ -43,6 +43,8 @@ from leadforge.pipeline.drafting import (
     validate_draft,
     validate_template,
 )
+from leadforge.pipeline.first_touch import FIRST_TOUCH_TEMPLATE_ID, render_first_touch
+from leadforge.pipeline.prospect_export import ExportUnavailable, ProspectExports
 from leadforge.pipeline.responses import apply_response_event
 from leadforge.pipeline.workspace import WorkspaceStore, is_secret_setting_key
 
@@ -161,6 +163,19 @@ class LMTestRequest(BaseModel):
     base_url: Optional[str] = None
     model: Optional[str] = None
     prospect_id: Optional[str] = None
+
+
+class ProspectExportRequest(BaseModel):
+    quantity: Annotated[int, Field(strict=True, gt=0)] | Literal["all"]
+    exclude_previous: bool = True
+
+
+def _export_response(filename: str, content: bytes) -> Response:
+    return Response(content, media_type="text/csv", headers={
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 def _default_workspace_path() -> Path:
@@ -546,6 +561,39 @@ def create_control_room_router(
 
     # ── 2. Prospects (Discovery, Evidence, Review) ─────────────────────────────
 
+    def _exports() -> ProspectExports:
+        path = _op_path()
+        if not path or not path.is_file():
+            raise HTTPException(status_code=409, detail="Operational SQLite store is unavailable.")
+        return ProspectExports(Path(workspace_db or _default_workspace_path()), path, _src_path())
+
+    def _run_export(operation, *args):
+        try:
+            return operation(*args)
+        except ExportUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (sqlite3.Error, ValueError) as exc:
+            raise HTTPException(status_code=503, detail="Export storage is unavailable. Try again shortly.") from exc
+
+    @router.get("/prospect-exports")
+    def prospect_export_summary(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return _run_export(_exports().summary)
+
+    @router.post("/prospect-exports")
+    def create_prospect_export(req: ProspectExportRequest, request: Request):
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            raise HTTPException(status_code=403, detail="Open the Control Room to export prospects.")
+        return _export_response(*_run_export(_exports().create, req.quantity, req.exclude_previous))
+
+    @router.get("/prospect-exports/{batch_id}")
+    def redownload_prospect_export(batch_id: str):
+        result = _run_export(_exports().redownload, batch_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Export batch was not found.")
+        return _export_response(*result)
+
     @router.get("/prospects")
     async def list_prospects(
         search: str = Query(default=""),
@@ -717,10 +765,33 @@ def create_control_room_router(
         items = ws.list_templates()
         for t in items:
             t["validation"] = validate_template(t["subject_template"], t["body_template"])
-        return {"items": items, "allowed_placeholders": sorted(ALLOWED_PLACEHOLDERS)}
+        return {
+            "items": items,
+            "allowed_placeholders": sorted(ALLOWED_PLACEHOLDERS),
+            "outreach_template": {
+                "id": FIRST_TOUCH_TEMPLATE_ID,
+                "name": "First-touch outreach",
+                "body_template": render_first_touch("[First Name]"),
+            },
+        }
+
+    @router.get("/templates/first-touch/preview")
+    async def preview_first_touch(prospect_id: str = Query(min_length=1)) -> Dict[str, Any]:
+        ws = _ws()
+        prospect = ws.get_prospect(prospect_id)
+        if not prospect:
+            raise HTTPException(status_code=404, detail="Prospect not found")
+        recipient = prospect["contact_email"]
+        if not recipient:
+            raise HTTPException(status_code=409, detail="This prospect has no recipient email")
+        first_name = ws.get_contact_first_name(prospect["business_id"], recipient)
+        return {"body": render_first_touch(first_name)}
+
 
     @router.put("/templates/{template_id}")
     async def save_template(template_id: str, req: TemplateUpdateRequest) -> Dict[str, Any]:
+        if template_id.strip() == FIRST_TOUCH_TEMPLATE_ID:
+            raise HTTPException(status_code=409, detail="First-touch outreach is a built-in template")
         ws = _ws()
         check = validate_template(req.subject_template, req.body_template)
         if not check["valid"]:
