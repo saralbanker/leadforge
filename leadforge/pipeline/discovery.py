@@ -97,6 +97,17 @@ _EMAIL_RE = re.compile(
 )
 _PIN_RE = re.compile(r"\b(\d{6})\b")
 _CONTACT_LINK_RE = re.compile(r"/(contact|contact-us|about|about-us|reach-us|products|product)", re.IGNORECASE)
+_OWNER_ROLE = r"(?:business owner|owner|co[- ]?founder|founder|proprietor)"
+_PHONE_LABEL = r"(?:phone|mobile|tel(?:ephone)?)(?:\s+(?:no\.?|number))?"
+_OWNER_NAME = r"[^\W\d_](?:[^\W\d_]|[ .'’\-]){0,69}"
+_OWNER_PHONE_RE = re.compile(
+    rf"(?:{_OWNER_ROLE}(?:['’]s)?\s+{_PHONE_LABEL}"
+    rf"|(?:{_OWNER_ROLE}\s*:\s*{_OWNER_NAME}|{_OWNER_NAME}\s*\({_OWNER_ROLE}\))"
+    rf"\s*[|,;–—-]\s*{_PHONE_LABEL})"
+    r"\s*[:–—-]?\s*(?P<phone>\+?\(?[0-9][0-9 ().-]{5,28}[0-9])",
+    re.IGNORECASE,
+)
+_CONTACT_BLOCKS = ("p", "li", "tr", "div", "address", "dd")
 
 
 def classify_email_category(email: str) -> Dict[str, Any]:
@@ -409,6 +420,33 @@ async def discover_indiamart_public(
             await client.aclose()
 
 
+def _extract_owner_phone_evidence(soup: BeautifulSoup, url: str) -> List[Dict[str, Any]]:
+    evidence: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for block in soup.find_all(_CONTACT_BLOCKS):
+        if block.find(_CONTACT_BLOCKS) or block.has_attr("hidden") or block.find_parent(attrs={"hidden": True}):
+            continue
+        text = " ".join(block.get_text(" ", strip=True).split())
+        match = _OWNER_PHONE_RE.fullmatch(text)
+        if not match:
+            continue
+        raw_phone = match["phone"]
+        canonical = canonical_phone(raw_phone)
+        if not 8 <= len(canonical) <= 15 or canonical in seen:
+            continue
+        seen.add(canonical)
+        snippet = sanitize_scraped_text(text)[:300]
+        evidence.append({
+            "kind": "owner_phone_provenance",
+            "source_provider": "official_website",
+            "source_url": url,
+            "snippet": snippet,
+            "evidence_ref": evidence_sha256(f"{url}|{canonical}|{snippet}"),
+            "metadata": {"phone": normalize_phone(raw_phone)},
+        })
+    return evidence
+
+
 def _extract_page_observations(html: str, url: str) -> Dict[str, Any]:
     """Extract compact emails, product headings, and sanitized snippet from HTML."""
     soup = BeautifulSoup(html, "html.parser")
@@ -481,6 +519,7 @@ def _extract_page_observations(html: str, url: str) -> Dict[str, Any]:
         "meta_description": meta_desc,
         "headings": headings,
         "emails": emails,
+        "owner_phone_evidence": _extract_owner_phone_evidence(soup, url),
         "subpages": subpages,
         "summary_text": summary_text,
         "content_classification": classification.classification,
@@ -678,6 +717,7 @@ def qualify_and_stage_prospect(
             "observed_at_utc": str(raw.get("discovered_at_utc") or utc_now()),
         })
     for obs in (enrichment or {}).get("observations") or []:
+        evidence_items.extend(obs.get("owner_phone_evidence") or [])
         if obs.get("summary_text"):
             evidence_items.append({
                 "kind": "website_observation",

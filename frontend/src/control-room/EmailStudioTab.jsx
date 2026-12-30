@@ -68,7 +68,7 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
   const selectTemplate = (tid) => {
     setSelectedTemplateId(tid);
     setOutreachPreview(null);
-    const t = templates.find((item) => item.id === tid);
+    const t = tid === outreachTemplate?.id ? outreachTemplate : templates.find((item) => item.id === tid);
     if (t) {
       setTmplForm({
         name: t.name,
@@ -94,7 +94,7 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
       const res = await fetch(`${apiBase}/control-room/templates/first-touch/preview?${query}`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Could not preview the outreach email.');
-      setOutreachPreview({ prospectId: selectedProspectId, body: data.body });
+      setOutreachPreview({ prospectId: selectedProspectId, subject: data.subject, body: data.body });
     } catch (err) {
       setError(String(err.message || err));
     } finally {
@@ -107,14 +107,19 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
     setError('');
     setMessage('');
     try {
-      const res = await fetch(`${apiBase}/control-room/templates/${encodeURIComponent(selectedTemplateId)}`, {
+      const path = showingOutreach ? 'first-touch/subject' : encodeURIComponent(selectedTemplateId);
+      const res = await fetch(`${apiBase}/control-room/templates/${path}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(tmplForm),
+        body: JSON.stringify(showingOutreach ? { subject: tmplForm.subject_template } : tmplForm),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Template validation failed');
-      setMessage('Template saved. Template edits do NOT authorize sending.');
+      setMessage(showingOutreach ? 'Outreach subject saved.' : 'Template saved. Template edits do NOT authorize sending.');
+      if (showingOutreach) {
+        setOutreachPreview(null);
+        onChanged?.();
+      }
       await loadAll();
     } catch (err) {
       setError(String(err.message || err));
@@ -221,13 +226,22 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
             </select>
           </div>
           {showingOutreach ? (
-            <div className="form-group">
-              <label className="form-label" htmlFor="outreach-tmpl-body">Body Template</label>
-              <textarea id="outreach-tmpl-body" className="form-input" rows={16} value={outreachTemplate.body_template} readOnly />
-              <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                Outreach uses this body with the subject from each approved draft. Recipients without a matching first name are greeted with “Hi,”.
-              </p>
-            </div>
+            <>
+              <div className="form-group">
+                <label className="form-label" htmlFor="outreach-tmpl-subject">Subject line</label>
+                <input id="outreach-tmpl-subject" className="form-input" value={tmplForm.subject_template}
+                  aria-describedby="outreach-subject-help" onChange={(e) => setTmplForm({ ...tmplForm, subject_template: e.target.value })} />
+                <small id="outreach-subject-help">Leave blank to use each approved draft’s subject.</small>
+              </div>
+              <div className="form-group">
+                <label className="form-label" htmlFor="outreach-tmpl-body">Body Template</label>
+                <textarea id="outreach-tmpl-body" className="form-input" rows={16} value={outreachTemplate.body_template} readOnly />
+              </div>
+              <button className="btn-primary" disabled={busy || tmplForm.subject_template === outreachTemplate.subject_template}
+                onClick={handleSaveTemplate} style={{ width: 'auto' }}>
+                <Save size={14} /> Save subject
+              </button>
+            </>
           ) : (
             <>
               <div className="form-group">
@@ -281,6 +295,8 @@ export default function EmailStudioTab({ apiBase, initialProspectId, onChanged }
               </button>
               {outreachPreview?.prospectId === selectedProspectId && (
                 <div className="form-group" style={{ marginTop: '0.75rem' }}>
+                  <label className="form-label" htmlFor="outreach-preview-subject">Subject</label>
+                  <input id="outreach-preview-subject" className="form-input" value={outreachPreview.subject || 'From approved draft'} readOnly />
                   <label className="form-label" htmlFor="outreach-preview">Personalized body</label>
                   <textarea id="outreach-preview" className="form-input" rows={12} value={outreachPreview.body} readOnly />
                 </div>

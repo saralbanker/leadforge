@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from leadforge.normalizer import canonical_phone, normalize_domain, normalize_email, normalize_phone
 from leadforge.outreach.cleaning import clean_company_name
-from leadforge.pipeline.first_touch import contact_first_name, has_contact_names
+from leadforge.pipeline.first_touch import FIRST_TOUCH_SUBJECT_KEY, contact_first_name, has_contact_names
 
 SECRET_KEY_PATTERN = re.compile(
     r"(^smtp\.|password|passwd|secret|token|api[_-]?key|credential|oauth|bearer|private[_-]?key)",
@@ -544,6 +544,10 @@ class WorkspaceStore:
             raise ValueError(f"Setting key '{clean_key}' is prohibited (non-secret configuration only)")
         if not isinstance(value, str):
             raise ValueError("Setting value must be a string")
+        if clean_key == FIRST_TOUCH_SUBJECT_KEY:
+            if value and not value.isprintable():
+                raise ValueError("Use a single line of printable text for the subject")
+            value = value.strip()
         now = utc_now()
         with self._connect() as conn:
             existing = conn.execute("SELECT description FROM settings WHERE key=?", (clean_key,)).fetchone()
@@ -748,33 +752,55 @@ class WorkspaceStore:
                 ),
             )
             if evidence_items:
-                for ev in evidence_items:
-                    snippet = str(ev.get("snippet") or "")
-                    ref = str(ev.get("evidence_ref") or evidence_sha256(f"{ev.get('source_url','')}|{snippet}"))
-                    eid = str(ev.get("id") or f"ev_{hashlib.sha256(f'{pid}|{ev.get('kind','')}|{ref}'.encode()).hexdigest()[:16]}")
-                    conn.execute(
-                        """INSERT OR IGNORE INTO prospect_evidence
-                           (id, prospect_id, kind, source_provider, source_url, snippet, evidence_ref, observed_at_utc, metadata_json)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                           ON CONFLICT(id) DO UPDATE SET observed_at_utc=excluded.observed_at_utc
-                           WHERE excluded.kind='email_provenance'
-                             AND excluded.metadata_json=prospect_evidence.metadata_json
-                             AND excluded.source_url=prospect_evidence.source_url
-                             AND excluded.evidence_ref=prospect_evidence.evidence_ref
-                             AND excluded.observed_at_utc>prospect_evidence.observed_at_utc""",
-                        (
-                            eid,
-                            pid,
-                            str(ev.get("kind") or "observation"),
-                            str(ev.get("source_provider") or ""),
-                            str(ev.get("source_url") or ""),
-                            snippet[:1000],
-                            ref,
-                            str(ev.get("observed_at_utc") or now),
-                            json.dumps(ev.get("metadata") or {}, sort_keys=True),
-                        ),
-                    )
+                self._insert_prospect_evidence(conn, pid, evidence_items, now)
         return self.get_prospect(pid), created  # type: ignore[return-value]
+
+    @staticmethod
+    def _insert_prospect_evidence(
+        conn: sqlite3.Connection, pid: str, evidence_items: Iterable[Dict[str, Any]], now: str,
+    ) -> None:
+        for ev in evidence_items:
+            snippet = str(ev.get("snippet") or "")
+            ref = str(ev.get("evidence_ref") or evidence_sha256(f"{ev.get('source_url','')}|{snippet}"))
+            eid = str(ev.get("id") or f"ev_{hashlib.sha256(f'{pid}|{ev.get('kind','')}|{ref}'.encode()).hexdigest()[:16]}")
+            conn.execute(
+                """INSERT OR IGNORE INTO prospect_evidence
+                   (id, prospect_id, kind, source_provider, source_url, snippet, evidence_ref, observed_at_utc, metadata_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET observed_at_utc=excluded.observed_at_utc
+                   WHERE excluded.kind='email_provenance'
+                     AND excluded.metadata_json=prospect_evidence.metadata_json
+                     AND excluded.source_url=prospect_evidence.source_url
+                     AND excluded.evidence_ref=prospect_evidence.evidence_ref
+                     AND excluded.observed_at_utc>prospect_evidence.observed_at_utc""",
+                (
+                    eid,
+                    pid,
+                    str(ev.get("kind") or "observation"),
+                    str(ev.get("source_provider") or ""),
+                    str(ev.get("source_url") or ""),
+                    snippet[:1000],
+                    ref,
+                    str(ev.get("observed_at_utc") or now),
+                    json.dumps(ev.get("metadata") or {}, sort_keys=True),
+                ),
+            )
+
+    def record_owner_phone_evidence(
+        self, prospect_id: str, website_url: str, evidence_items: Iterable[Dict[str, Any]],
+    ) -> bool:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                """SELECT id FROM prospects WHERE id=? AND website_url=?
+                   AND exclusion_status='clear' AND review_status<>'EXCLUDED'
+                   AND eligibility_status<>'excluded'""",
+                (prospect_id, website_url),
+            ).fetchone()
+            if current is None:
+                return False
+            self._insert_prospect_evidence(conn, prospect_id, evidence_items, utc_now())
+        return True
 
     def get_prospect(self, prospect_id: str) -> Optional[Dict[str, Any]]:
         with self._connect(readonly=True) as conn:
@@ -800,6 +826,7 @@ class WorkspaceStore:
         self,
         *,
         search: str = "",
+        category: str = "",
         review_status: str = "",
         email_category: str = "",
         geo_status: str = "",
@@ -818,6 +845,10 @@ class WorkspaceStore:
         if review_status:
             clauses.append("review_status = ?")
             params.append(review_status)
+        if category.strip():
+            for term in category.lower().split():
+                clauses.append("instr(lower(category), ?) > 0")
+                params.append(term)
         if email_category:
             clauses.append("email_category = ?")
             params.append(email_category)

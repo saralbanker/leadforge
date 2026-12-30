@@ -38,6 +38,7 @@ from leadforge.pipeline import (
     validate_draft,
     validate_template,
 )
+from leadforge.pipeline.owner_phone_lookup import _PublicWebsiteTransport
 
 
 from test_operational_phase2 import apply, approval, dsn, tls  # noqa: F401
@@ -426,6 +427,126 @@ def test_template_and_draft_deterministic_validation():
 
 
 # ── Phase 3: Control Room API + Loop 1 SQLite Integration ─────────────────────
+
+
+def test_enrich_prospect_records_only_explicit_owner_phones(tmp_path):
+    website = "https://apexboilers.example"
+    contact = f"{website}/contact-us"
+    contact_html = """
+        <p>Office phone: +91 79 2468 1357</p>
+        <div><p>Owner: Priya Desai</p><p>Sales phone: +91 97654 32109</p></div>
+        <p>Owner phone: <a href="tel:+919824613507">+91 98246 13507</a></p>
+        <p>Founder: Priya Desai | Mobile: +91 98246 13507</p>
+        <p>Proprietor: Arun Shah | Mobile: +91 98761 23450</p>
+        <p>Owner mobile: 9999999999</p>
+        <p hidden>Owner phone: +91 98240 12345</p>
+    """
+    path = tmp_path / "workspace.db"
+    ws = WorkspaceStore(path)
+    prospect, _ = ws.upsert_prospect({
+        "business_id": "apex", "name": "Apex Boiler Works", "website_url": website,
+        "phone": "+917924681357",
+    })
+    app = FastAPI()
+    app.include_router(create_control_room_router(
+        workspace_db=path,
+        operational_db=tmp_path / "absent-op.db",
+        source_db=tmp_path / "absent-source.db",
+        http_client_factory=lambda: _mock_http_client({
+            website: (200, WEBSITE_HTML),
+            contact: (200, contact_html),
+        }),
+    ))
+    url = f"/api/control-room/prospects/{prospect['id']}"
+
+    with TestClient(app) as client:
+        for _ in range(2):
+            response = client.post(f"{url}/enrich")
+            assert response.status_code == 200
+            assert response.json()["authorizes_sending"] is False
+        saved = client.get(url).json()
+
+    phones = [ev for ev in saved["evidence"] if ev["kind"] == "owner_phone_provenance"]
+    assert sorted(ev["metadata"]["phone"] for ev in phones) == ["+919824613507", "+919876123450"]
+    assert all(ev["source_url"] == contact and ev["evidence_ref"] for ev in phones)
+    assert saved["phone"] == prospect["phone"]
+
+
+def test_find_industry_owner_phones_uses_saved_prospects_then_public_search(tmp_path):
+    path = tmp_path / "workspace.db"
+    ws = WorkspaceStore(path)
+    for name, category in (
+        ("Apex", "Industrial Steam Boilers"),
+        ("Duplicate", "Industrial Boilers"),
+        ("Unrelated", "Textiles"),
+        ("Excluded", "Industrial Boilers"),
+    ):
+        ws.upsert_prospect({
+            "business_id": name.lower(), "name": name, "category": category,
+            "website_url": f"https://{name.lower()}.example/",
+            "review_status": "EXCLUDED" if name == "Excluded" else "PENDING_REVIEW",
+        })
+
+    requests = []
+    search_blocked = False
+
+    def handler(request):
+        requests.append(request)
+        if request.url.host == "html.duckduckgo.com":
+            assert "Industrial Boilers" in request.url.params["q"]
+            if search_blocked:
+                return httpx.Response(429)
+            html = """
+                <div class="result"><a class="result__a" href="https://textile.example/">Textile Works</a></div>
+                <div class="result"><a class="result__a" href="https://orbit.example/">Orbit Fabrication</a></div>
+            """
+        elif request.url.host in {"apex.example", "duplicate.example"}:
+            html = "<p>Owner phone: +91 98246 13507</p>"
+        elif request.url.host == "textile.example":
+            html = "<title>Textile Works</title><p>Textiles in Ahmedabad</p><p>Owner phone: +91 98246 13508</p>"
+        elif request.url.host == "orbit.example":
+            html = "<title>Orbit Fabrication</title><p>Industrial boilers, Ahmedabad</p><p>Owner phone: +91 98761 23450</p>"
+        else:
+            raise AssertionError(f"Unexpected URL {request.url}")
+        return httpx.Response(200, text=html)
+
+    app = FastAPI()
+    app.include_router(create_control_room_router(
+        workspace_db=path, operational_db=tmp_path / "absent-op.db", source_db=tmp_path / "absent-source.db",
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    ))
+    lookup = "/api/control-room/prospects/find-owner-phones"
+    with TestClient(app) as client:
+        response = client.post(lookup, json={"industry": "Industrial Boilers", "count": 2})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["found"] == result["requested"] == 2
+        assert result["authorizes_sending"] is False
+        assert {p["phone"] for p in result["results"]} == {"+919824613507", "+919876123450"}
+        public = next(p for p in result["results"] if p["company"] == "Orbit Fabrication")
+        assert public["source_url"] == "https://orbit.example/"
+        assert ws.get_prospect(public["prospect_id"])["review_status"] == "PENDING_REVIEW"
+        assert len(ws.list_prospects()) == 5
+        assert {r.url.host for r in requests} == {
+            "apex.example", "duplicate.example", "html.duckduckgo.com", "textile.example", "orbit.example",
+        }
+
+        requests.clear()
+        repeat = client.post(lookup, json={"industry": "Industrial Boilers", "count": 2})
+        assert repeat.json()["found"] == 2
+        assert repeat.json()["websites_checked"] == 0
+        assert not requests
+        assert client.post(lookup, json={"industry": "Industrial Boilers", "count": 0}).status_code == 422
+        search_blocked = True
+        partial = client.post(lookup, json={"industry": "Industrial Boilers", "count": 50}).json()
+        assert (partial["requested"], partial["found"], partial["search_status"]) == (50, 2, "blocked")
+
+
+@pytest.mark.anyio
+async def test_owner_phone_batch_transport_rejects_non_public_addresses():
+    async with httpx.AsyncClient(transport=_PublicWebsiteTransport(), trust_env=False) as client:
+        with pytest.raises(httpx.ConnectError, match="no public address"):
+            await client.get("http://127.0.0.1/")
 
 
 def test_control_room_full_flow_and_held_candidate(tmp_path, loopback, monkeypatch):  # noqa: F811

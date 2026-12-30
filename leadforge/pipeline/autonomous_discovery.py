@@ -228,11 +228,12 @@ async def search_public_manufacturers(
     category: str,
     *,
     limit: int = 15,
+    business_type: str = "manufacturer",
     timeout_seconds: float = 12.0,
     client: Optional[httpx.AsyncClient] = None,
 ) -> Dict[str, Any]:
     """Run one permitted DuckDuckGo HTML query and return filtered official-site candidates."""
-    query = f"{category} manufacturer {area} {city} official website"
+    query = " ".join(part for part in (category, business_type, area, city, "official website") if part)
     owns_client = client is None
     if owns_client:
         client = httpx.AsyncClient(headers=SEARCH_HEADERS, timeout=timeout_seconds, follow_redirects=True, verify=True)

@@ -13,7 +13,7 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from leadforge.pipeline.first_touch import contact_first_name, has_contact_names, render_first_touch
+from leadforge.pipeline.first_touch import contact_first_name, first_touch_subject, has_contact_names, render_first_touch
 
 from . import scheduler, store as persistence
 from .database import (
@@ -227,6 +227,8 @@ def candidates(workspace, store=None):
             closing(connect(store.path, readonly=True)) if store else nullcontext()) as db:
         if db:
             db.execute("BEGIN")
+        ws.execute("BEGIN")
+        subject = first_touch_subject(ws)
         named_contacts = has_contact_names(ws)
         for row in ws.execute(_DRAFTS + " ORDER BY d.created_at_utc,d.id"):
             biz, addr = row["business_id"], row["recipient_email"]
@@ -241,7 +243,7 @@ def candidates(workspace, store=None):
             businesses.add(biz)
             addresses.add(addr)
             first_name = contact_first_name(ws, biz, addr) if named_contacts else ""
-            yield dict(row, first_name=first_name)
+            yield dict(row, first_name=first_name, subject=subject or row["subject"])
 
 
 def _scope(selected, provider_basis, batch_permission, source_hashes):
@@ -288,7 +290,7 @@ def prepare(store, *, count, output, provider_basis, draft_ids=None, batch_permi
                                 frozen_list=frozen.getvalue().encode(), template=scope, daily_cap=count)
     raw = scheduler.prepare(store, draft_db=settings["workspace"], draft_ids=[item["draft_ref"] for item in selected],
                             campaign=campaign, launch=campaign, daily_cap=count, reply_to=settings["sender"],
-                            owner_bodies={item["draft_ref"]: item["body"] for item in selected})
+                            owner_copy={item["draft_ref"]: (item["subject"], item["body"]) for item in selected})
     batch = decode(raw)
     require([_check_draft(settings, item, provider_basis, batch_permission, require_basis=require_basis)
              for item in batch["messages"]] == [(item, source_hashes[item["draft_ref"]]) for item in selected],
@@ -301,11 +303,14 @@ def prepare(store, *, count, output, provider_basis, draft_ids=None, batch_permi
 
 def _check_draft(settings, item, basis, batch_permission=False, *, require_basis=True, templated=True):
     with closing(connect(settings["workspace"], readonly=True)) as ws:
+        ws.execute("BEGIN")
         row = ws.execute(_DRAFTS + " AND d.id=?", (item["draft_ref"],)).fetchone()
         qualified = row and _qualified(ws, row)
         first_name = ""
         if qualified and templated and has_contact_names(ws):
             first_name = contact_first_name(ws, row["business_id"], row["recipient_email"])
+        if row and templated:
+            row = dict(row, subject=first_touch_subject(ws) or row["subject"])
     body = row["body"] if row else ""
     if templated:
         body = render_first_touch(first_name)

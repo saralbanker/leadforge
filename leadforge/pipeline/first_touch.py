@@ -1,6 +1,7 @@
 """Shared copy and recipient greeting for the owner outreach template."""
 
 FIRST_TOUCH_TEMPLATE_ID = "owner-first-touch"
+FIRST_TOUCH_SUBJECT_KEY = "outreach.first_touch_subject"
 FIRST_TOUCH_BODY = """{greeting}
 
 I'm kind of in a tricky situation and wonder if you can help.
@@ -25,6 +26,13 @@ Do you think you could help me out?
 
 Thanks,
 Saral Banker"""
+
+
+def first_touch_subject(ws):
+    if not ws.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():
+        return ""
+    row = ws.execute("SELECT value FROM settings WHERE key=?", (FIRST_TOUCH_SUBJECT_KEY,)).fetchone()
+    return row["value"] if row else ""
 
 
 def has_contact_names(ws):

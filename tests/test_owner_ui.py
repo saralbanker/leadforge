@@ -180,6 +180,46 @@ def test_owner_template_matches_preview_and_wire(window, campaign, tmp_path):  #
     assert client.get("/api/control-room/drafts").json() == original_drafts
 
 
+def test_first_touch_subject_edit_reaches_batch_and_invalidates_old_preview(window, campaign, tmp_path, monkeypatch):  # noqa: F811
+    from base64 import b64decode
+
+    from fastapi import FastAPI
+
+    from leadforge.control_room_api import create_control_room_router
+    from leadforge.operational.synthetic import decode, parse_mail
+
+    monkeypatch.delenv("LEADFORGE_STRICT_OFFLINE", raising=False)
+    old_grant = setup(window)
+    studio = FastAPI()
+    studio.include_router(create_control_room_router(workspace_db=campaign.workspace))
+    client = TestClient(studio)
+    base = "/api/control-room/templates"
+    edit = f"{base}/first-touch/subject"
+    assert client.put(edit, json={"subject": "Hello\r\nBcc: extra@example.test"}).status_code == 400
+    subject = "A question about your workflow"
+    saved = client.put(edit, json={"subject": f" {subject} "})
+    assert saved.json() == {"subject": subject, "authorizes_sending": False}
+    assert client.get(base).json()["outreach_template"]["subject_template"] == subject
+    personal = client.get(f"{base}/first-touch/preview", params={"prospect_id": "07"}).json()
+    assert personal["subject"] == subject
+
+    stale = window.post("/api/owner/start", json=old_grant)
+    assert stale.status_code == 409 and "Draft" in stale.json()["detail"]
+    assert window.store.status()["stopped"]
+    drafts = window.get("/api/owner/status").json()["drafts"]
+    assert next(draft for draft in drafts if draft["id"] == "07")["subject"] == subject
+    before = set((tmp_path / "private").glob("batch-*.json"))
+    fresh = window.post("/api/owner/preview", json={"ids": ["07"], "basis": BASIS})
+    assert fresh.json()["messages"][0]["subject"] == subject
+    artifact, = set((tmp_path / "private").glob("batch-*.json")) - before
+    item, = decode(artifact.read_bytes())["messages"]
+    assert item["identity"]["subject"] == str(parse_mail(b64decode(item["payload_b64"]))["Subject"]) == subject
+
+    assert client.put(edit, json={"subject": ""}).status_code == 200
+    drafts = window.get("/api/owner/status").json()["drafts"]
+    assert next(draft for draft in drafts if draft["id"] == "07")["subject"] == "An offer"
+
+
 @pytest.mark.parametrize("campaign", [36], indirect=True)
 def test_daily_limit_updates_an_existing_owner_database(window, campaign, monkeypatch):  # noqa: F811
     from pathlib import Path

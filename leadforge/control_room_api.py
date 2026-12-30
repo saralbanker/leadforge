@@ -11,7 +11,7 @@ Design invariants:
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 import json
 import os
 from pathlib import Path
@@ -43,7 +43,8 @@ from leadforge.pipeline.drafting import (
     validate_draft,
     validate_template,
 )
-from leadforge.pipeline.first_touch import FIRST_TOUCH_TEMPLATE_ID, render_first_touch
+from leadforge.pipeline.first_touch import FIRST_TOUCH_SUBJECT_KEY, FIRST_TOUCH_TEMPLATE_ID, render_first_touch
+from leadforge.pipeline.owner_phone_lookup import find_industry_owner_phones
 from leadforge.pipeline.prospect_export import ExportUnavailable, ProspectExports
 from leadforge.pipeline.responses import apply_response_event
 from leadforge.pipeline.workspace import WorkspaceStore, is_secret_setting_key
@@ -101,12 +102,21 @@ class DiscoverRequest(BaseModel):
     check_mx: bool = False
 
 
+class OwnerPhoneLookupRequest(BaseModel):
+    industry: str = Field(min_length=1, max_length=120)
+    count: int = Field(default=20, ge=1, le=1000)
+
+
 class TemplateUpdateRequest(BaseModel):
     name: str
     category: str = "website_design"
     subject_template: str
     body_template: str
     description: str = ""
+
+
+class FirstTouchSubjectRequest(BaseModel):
+    subject: str
 
 
 class GenerateDraftRequest(BaseModel):
@@ -726,6 +736,17 @@ def create_control_room_router(
         )
         return {**result, "authorizes_sending": False}
 
+    @router.post("/prospects/find-owner-phones")
+    async def find_owner_phones(req: OwnerPhoneLookupRequest) -> Dict[str, Any]:
+        industry = " ".join(req.industry.split())
+        if not any(char.isalnum() for char in industry):
+            raise HTTPException(status_code=422, detail="Enter an industry name.")
+        async with AsyncExitStack() as stack:
+            client = await stack.enter_async_context(http_client_factory()) if http_client_factory else None
+            return await find_industry_owner_phones(
+                _ws(), industry, req.count, operational_db=_op_path(), source_db=_src_path(), client=client,
+            )
+
     @router.post("/prospects/{prospect_id}/enrich")
     async def enrich_prospect(prospect_id: str, check_mx: bool = Query(default=False)) -> Dict[str, Any]:
         ws = _ws()
@@ -771,6 +792,7 @@ def create_control_room_router(
             "outreach_template": {
                 "id": FIRST_TOUCH_TEMPLATE_ID,
                 "name": "First-touch outreach",
+                "subject_template": ws.get_setting(FIRST_TOUCH_SUBJECT_KEY),
                 "body_template": render_first_touch("[First Name]"),
             },
         }
@@ -785,8 +807,15 @@ def create_control_room_router(
         if not recipient:
             raise HTTPException(status_code=409, detail="This prospect has no recipient email")
         first_name = ws.get_contact_first_name(prospect["business_id"], recipient)
-        return {"body": render_first_touch(first_name)}
+        return {"subject": ws.get_setting(FIRST_TOUCH_SUBJECT_KEY), "body": render_first_touch(first_name)}
 
+    @router.put("/templates/first-touch/subject")
+    async def save_first_touch_subject(req: FirstTouchSubjectRequest) -> Dict[str, Any]:
+        try:
+            saved = _ws().set_setting(FIRST_TOUCH_SUBJECT_KEY, req.subject)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"subject": saved["value"], "authorizes_sending": False}
 
     @router.put("/templates/{template_id}")
     async def save_template(template_id: str, req: TemplateUpdateRequest) -> Dict[str, Any]:

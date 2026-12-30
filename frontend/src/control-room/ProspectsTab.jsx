@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
-  CheckCircle2, Database, Globe, Mail, RefreshCw, Search, ShieldAlert, X,
+  CheckCircle2, Database, Globe, Mail, Phone, RefreshCw, Search, ShieldAlert, X,
 } from 'lucide-react';
 import EmptyState from '../components/EmptyState';
 import ErrorState from '../components/ErrorState';
@@ -20,6 +20,10 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
   const [eligEvidence, setEligEvidence] = useState('');
   const [selected, setSelected] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [ownerIndustry, setOwnerIndustry] = useState('');
+  const [ownerCount, setOwnerCount] = useState(20);
+  const [ownerLookup, setOwnerLookup] = useState(null);
+  const [lookingUpOwners, setLookingUpOwners] = useState(false);
 
   const [city, setCity] = useState('Ahmedabad');
   const [category, setCategory] = useState('Industrial Boilers');
@@ -134,6 +138,32 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
     }
   };
 
+  const handleFindOwnerPhones = async (e) => {
+    e.preventDefault();
+    setLookingUpOwners(true);
+    setBusy(true);
+    setOwnerLookup(null);
+    setError('');
+    setMessage('');
+    try {
+      const res = await fetch(`${apiBase}/control-room/prospects/find-owner-phones`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ industry: ownerIndustry.trim(), count: Number(ownerCount) }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Owner phone lookup failed');
+      await loadProspects();
+      setOwnerLookup(data);
+      onChanged?.();
+    } catch (err) {
+      setError(String(err.message || err));
+    } finally {
+      setLookingUpOwners(false);
+      setBusy(false);
+    }
+  };
+
   const handleEligibility = async (id, eligibilityStatus) => {
     setBusy(true);
     setError('');
@@ -192,7 +222,12 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Enrichment failed');
       setSelected(data.prospect);
-      setMessage(`Website enrichment finished: ${data.enrichment.status}.`);
+      const foundOwnerPhone = data.enrichment.observations?.some((page) => page.owner_phone_evidence?.length);
+      if (data.enrichment.status !== 'ok') {
+        setError(data.enrichment.error || 'Website enrichment could not complete.');
+      } else {
+        setMessage(foundOwnerPhone ? 'Owner phone found on the official website.' : 'No owner phone was found on the pages checked.');
+      }
       await loadProspects();
       onChanged?.();
     } catch (err) {
@@ -201,6 +236,9 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
       setBusy(false);
     }
   };
+
+  const ownerPhones = (selected?.evidence || []).filter((ev) => ev.kind === 'owner_phone_provenance');
+  const otherEvidence = (selected?.evidence || []).filter((ev) => ev.kind !== 'owner_phone_provenance');
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.5rem' }}>
@@ -240,6 +278,54 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
           {message}
         </div>
       )}
+
+      <section className="panel">
+        <h2 className="panel-title"><Phone size={16} /> Find Owner Phones</h2>
+        <form onSubmit={handleFindOwnerPhones} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'flex-end' }}>
+          <div>
+            <label className="form-label" htmlFor="owner-industry">Industry</label>
+            <input id="owner-industry" className="form-input" placeholder="Industrial boilers" required maxLength={120}
+              value={ownerIndustry} onChange={(e) => setOwnerIndustry(e.target.value)} disabled={lookingUpOwners} />
+          </div>
+          <div>
+            <label className="form-label" htmlFor="owner-count">Numbers to find</label>
+            <input id="owner-count" type="number" min={1} max={1000} required className="form-input" style={{ width: 110 }}
+              value={ownerCount} onChange={(e) => setOwnerCount(e.target.value)} disabled={lookingUpOwners} />
+          </div>
+          <button type="submit" className="btn-primary" style={{ width: 'auto' }} disabled={busy || !ownerIndustry.trim()}>
+            <Phone size={14} /> {lookingUpOwners ? 'Finding owner phones…' : 'Find Owner Phones'}
+          </button>
+        </form>
+        <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.6rem' }}>
+          Checks saved prospects and searches official websites in Ahmedabad and Gandhinagar for more matches.
+        </p>
+        {ownerLookup && (
+          <div style={{ marginTop: '0.75rem', overflowX: 'auto' }}>
+            <p role="status">Found {ownerLookup.found} of {ownerLookup.requested} requested numbers for {ownerLookup.industry}.{' '}
+              {ownerLookup.search_status === 'timed_out' && 'The lookup reached its time limit.'}
+              {ownerLookup.search_status === 'offline' && 'Offline mode used saved evidence.'}
+              {['blocked', 'error'].includes(ownerLookup.search_status) && 'Web search was unavailable.'}
+            </p>
+            {ownerLookup.results.length > 0 && (
+              <table className="data-table" style={{ width: '100%', textAlign: 'left' }}>
+                <thead><tr><th>Company</th><th>Owner Phone</th><th>Evidence</th></tr></thead>
+                <tbody>
+                  {ownerLookup.results.map((result) => (
+                    <tr key={result.phone}>
+                      <td><button className="btn-secondary" type="button" onClick={() => openDetail(result.prospect_id)}>{result.company}</button></td>
+                      <td style={{ whiteSpace: 'nowrap' }}>{result.phone}</td>
+                      <td>
+                        <div>{result.snippet}</div>
+                        <a href={result.source_url} target="_blank" rel="noopener noreferrer">Official website source</a>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+      </section>
 
       <section className="panel">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
@@ -374,6 +460,18 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
             <div className="detail-row"><span>Source:</span><strong>{selected.source_provider} ({selected.source_type})</strong></div>
             <div className="detail-row"><span>Geography:</span><strong>{selected.geo_status}</strong></div>
             <div className="detail-row"><span>Email:</span><strong>{selected.contact_email || 'missing'}</strong></div>
+            <div className="detail-section-title">Owner Phone</div>
+            {ownerPhones.length ? ownerPhones.map((ev) => (
+              <div key={ev.id} style={{ marginBottom: '0.5rem', fontSize: '0.82rem' }}>
+                <strong>{ev.metadata.phone}</strong>
+                <div>{ev.snippet}</div>
+                <a href={ev.source_url} target="_blank" rel="noopener noreferrer">Official website source</a>
+              </div>
+            )) : (
+              <div className="detail-row">
+                <span>{selected.website_url ? 'No owner phone recorded' : 'An official website is required for lookup'}</span>
+              </div>
+            )}
             <div className="detail-row"><span>Email Category:</span><strong>{selected.email_category}{selected.freemail_provider ? ` (${selected.freemail_provider})` : ''}</strong></div>
             <div className="detail-row"><span>Domain MX:</span><strong>{selected.domain_mx_status}</strong></div>
             <div className="detail-row"><span>Mailbox Status:</span><strong>{selected.mailbox_status}</strong></div>
@@ -413,13 +511,13 @@ export default function ProspectsTab({ apiBase, onDraftProspect, onChanged }) {
               </button>
               {selected.website_url && (
                 <button className="btn-secondary" disabled={busy} onClick={() => handleEnrich(selected.id)}>
-                  <Globe size={14} /> Enrich Site
+                  <Globe size={14} /> Enrich Site & Find Owner Phone
                 </button>
               )}
             </div>
 
-            <div className="detail-section-title">Recorded Evidence ({selected.evidence?.length || 0})</div>
-            {(selected.evidence || []).map((ev) => (
+            <div className="detail-section-title">Recorded Evidence ({otherEvidence.length})</div>
+            {otherEvidence.map((ev) => (
               <div key={ev.id} style={{ padding: '0.6rem', borderRadius: 8, background: 'rgba(11,15,25,0.6)', border: '1px solid var(--border-color)', marginBottom: '0.5rem', fontSize: '0.78rem' }}>
                 <div style={{ fontWeight: 600, color: 'var(--color-accent)' }}>{ev.kind} • {ev.evidence_ref}</div>
                 <div style={{ color: 'var(--text-secondary)', marginTop: 2, wordBreak: 'break-all' }}>{ev.source_url}</div>

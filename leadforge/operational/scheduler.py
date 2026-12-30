@@ -49,7 +49,7 @@ def register_campaign(store, *, campaign_id, sender, frozen_list, template, dail
             "template_sha256": digest(template)}
 
 
-def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_date=None, reply_to=None, owner_bodies=None):
+def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_date=None, reply_to=None, owner_copy=None):
     """Read selected approved drafts as input and serialize a private review artifact."""
     require(1 <= len(draft_ids) <= daily_cap and len(set(draft_ids)) == len(draft_ids),
             "Choose distinct approved draft IDs within the requested cap")
@@ -57,7 +57,7 @@ def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_dat
         require_schema(db)
         control = db.execute("SELECT mode, daily_cap FROM control WHERE id=1").fetchone()
         cap = control["daily_cap"] if control["mode"] == "owner" else MAX_CAP
-        require(daily_cap <= cap and (owner_bodies is None or control["mode"] == "owner"),
+        require(daily_cap <= cap and (owner_copy is None or control["mode"] == "owner"),
                 "Requested cap or copy exceeds the scheduler scope")
         policy = db.execute("""SELECT c.sender, c.daily_cap, s.template_sha256 FROM campaigns c
                                JOIN campaign_steps s ON s.campaign=c.id AND s.step=1 WHERE c.id=?""",
@@ -87,15 +87,15 @@ def prepare(store, *, draft_db, draft_ids, campaign, launch, daily_cap, send_dat
                     "Selected draft does not match the frozen business and recipient")
             sender = policy["sender"]
             mid = f"{uuid4().hex}@{sender.rsplit('@', 1)[1]}"
+            subject, body = owner_copy[draft_id] if owner_copy is not None else (draft["subject"], draft["body"])
             mail = EmailMessage(policy=SMTP)
-            mail["From"], mail["To"], mail["Subject"] = sender, draft["recipient_email"], draft["subject"]
+            mail["From"], mail["To"], mail["Subject"] = sender, draft["recipient_email"], subject
             mail["Reply-To"] = reply_to or sender
             mail["Message-ID"], mail["Date"] = f"<{mid}>", format_datetime(now)
-            body = owner_bodies[draft_id] if owner_bodies is not None else draft["body"]
             mail.set_content(body, cte="quoted-printable")
             payload = mail.as_bytes()
             identity = Message(mid, draft["business_id"], draft["recipient_email"], sender, policy["template_sha256"],
-                               digest(payload), draft["subject"], digest(payload.split(b"\r\n\r\n", 1)[1]))
+                               digest(payload), subject, digest(payload.split(b"\r\n\r\n", 1)[1]))
             _validated_wire_payload(identity, payload, synthetic=False, reply_to=reply_to)
             messages.append(dict(identity=asdict(identity), payload_b64=b64encode(payload).decode(), draft_ref=draft_id))
     return encode(dict(format="leadforge-first-touch-batch-v1", campaign=campaign, launch=launch,
